@@ -58,6 +58,9 @@ struct Space: Codable, Identifiable, Equatable {
     /// tab of one, open or opened later, until it is let back in from any
     /// of them (Browser.toggleSiteMute). Nil for none.
     var mutedSites: [String]? = nil
+    /// Hide from AI, Don't Keep Day Threads, Don't Keep History
+    /// (SpacePrivacy). This Mac's choices, not synced. Nil for none.
+    var privacy: SpacePrivacy? = nil
     /// The engine the field searches with in it, an Engine's raw value
     /// (EngineChoice.space). Nil for Settings › Search's, the default.
     var search: String? = nil
@@ -356,6 +359,7 @@ enum Spaces {
         }
         routes = routing(saved)
         sharing = Set(saved.filter { !$0.ownSignIns }.map(\.id))
+        SpacePrivacy.take(saved)
         // Symbols from before, each its emoji, written back once; one
         // picked from the Icon tab (SpaceSymbols) stays.
         let old = { (icon: String) in !isEmoji(icon) && !SpaceSymbols.all.contains { $0.symbol == icon } }
@@ -417,6 +421,7 @@ enum Spaces {
         try? data.write(to: file, options: .atomic)
         routes = routing(spaces)
         sharing = Set(spaces.filter { !$0.ownSignIns }.map(\.id))
+        SpacePrivacy.take(spaces)
         NotificationCenter.default.post(name: changed, object: nil)
     }
 
@@ -828,11 +833,15 @@ extension Browser {
         settleShared(tabs, in: spaceID)
         let fromShowing = showsShared(spaceID), toShowing = showsShared(id)
         let pinOrder = sharedPins?.map(\.id)
+        // Nothing of an agent's goes along into a space hidden from AI.
+        let keptOut = keptOut(goingTo: id)
         // Everything the switch writes, in one transaction (`quietly`).
         quietly {
             spaceStep = forward ? 1 : -1
             pinsStayed = fromShowing && toShowing
-            let along = { (tab: Tab) in self.travels(tab) || tab.everywhere != nil && fromShowing && toShowing }
+            let along = { (tab: Tab) in
+                self.travels(tab) && !keptOut.contains { $0 === tab } || tab.everywhere != nil && fromShowing && toShowing
+            }
             let staying = tabs.filter(along)
             // Each knows the space it came from, its folder's and kept
             // place's (`home`), and is back at home there.

@@ -27,7 +27,9 @@ extension Browser {
     /// A local agent's tab signed in as a space's own sign-ins has that
     /// space for its home too: it, and the task's folder it is in, show
     /// only there, never in a space signed in as someone else (feedback
-    /// #448). One with the shared sign-ins still follows you.
+    /// #448). One with the shared sign-ins still follows you, but never
+    /// into a space hidden from AI: opened while one is on screen, it is
+    /// kept in the space it was opened for (SpacePrivacy).
     func placeAssistantTab(_ tab: Tab) {
         guard tab.bench else { return }
         let home: Space?
@@ -42,6 +44,7 @@ extension Browser {
             }
         } else if tab.agent != nil, tab.agent != Agents.script {
             home = Spaces.ownSpace(of: tab.store).flatMap { id in spaces.first { Spaces.signIn(of: $0.id) == id && $0.ownSignIns } }
+                ?? (hidesFromAI(space: spaceID) ? agentHome(for: tab) : nil)
         } else {
             home = nil
         }
