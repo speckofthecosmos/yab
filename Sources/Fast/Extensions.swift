@@ -815,7 +815,14 @@ final class Extensions: NSObject, ObservableObject {
                 self?.forgetListings()
                 self?.rowChanged()
             },
+            // The tab in front, a peek while one is up (`peekInFront`). Both
+            // are told before they are set, `peeking` just after: so the
+            // peek is read from the browser, the row's tab from the news.
             browser.changes(\.activeID)
+                .combineLatest(browser.peekFront.$page)
+                .map { [weak self, weak browser] active, _ in
+                    browser.flatMap { self?.peekInFront(of: $0)?.id } ?? active
+                }
                 .removeDuplicates()
                 .scan((nil, nil)) { ($0.1, $1) }
                 .sink { [weak self, weak browser] pair in
@@ -826,6 +833,8 @@ final class Extensions: NSObject, ObservableObject {
                     if let browser, [pair.0, pair.1].contains(where: { id in
                         browser.tabs.contains { $0.id == id && $0.unopened && ($0.kept || $0.pin != nil) }
                     }) { self?.news.rowChanged() }
+                    // So is a peek: WebKit drops the switch to a tab it hasn't been told of.
+                    if let browser, let new = pair.1, self?.peekInFront(of: browser)?.id == new { self?.news.rowChanged() }
                     self?.turns[key, default: TabNews()].activated(from: pair.0, to: pair.1)
                     self?.tellSoon()
                 },
@@ -970,6 +979,23 @@ final class Extensions: NSObject, ObservableObject {
         return seenOnce(browser.tabs + otherSpaces(of: browser), in: browser)
     }
 
+    /// A peek up over the window's tab (LinkPeek), when extensions know its
+    /// page: the tab in front of the window until it is put away. A password
+    /// manager asks for the active tab to know the site, and was told the
+    /// page under the peek: it offered that site's logins on the peek's
+    /// sign-in form, and found the right ones only once it was kept.
+    func peekInFront(of browser: Browser) -> Tab? {
+        guard let peek = browser.peeking, browser.outside.contains(where: { $0 === peek }),
+              offered(peek, in: browser) else { return nil }
+        return peek
+    }
+
+    /// The tab in front of a window: its peek while one is up, else the row's.
+    func frontTab(in browser: Browser?) -> Tab? {
+        guard let browser else { return nil }
+        return peekInFront(of: browser) ?? browser.active
+    }
+
     /// A window's tabs as `visibleTabs` lists them, and each one's place,
     /// kept until the main thread's turn ends or the row changes. WebKit
     /// asks a window for its tabs and a tab for its place once for every
@@ -978,7 +1004,9 @@ final class Extensions: NSObject, ObservableObject {
     func listing(_ browser: Browser) -> (adapters: [any WKWebExtensionTab], places: [Tab.ID: Int]) {
         let key = Self.key(of: browser)
         if let known = listings[key], known.browser === browser { return (known.adapters, known.places) }
-        let tabs = visibleTabs(in: browser)
+        // A peek in front is in the list, last, at no tab's expense: WebKit
+        // leaves out every tab of a window whose tab in front isn't listed.
+        let tabs = visibleTabs(in: browser) + (peekInFront(of: browser).map { [$0] } ?? [])
         var places: [Tab.ID: Int] = [:]
         places.reserveCapacity(tabs.count)
         for (index, tab) in tabs.enumerated() where places[tab.id] == nil { places[tab.id] = index }
@@ -1043,7 +1071,7 @@ final class Extensions: NSObject, ObservableObject {
     }
 
     func activeAdapter(in browser: Browser?) -> ExtensionTab? {
-        guard let tab = browser?.active, seen(tab) else { return nil }
+        guard let tab = frontTab(in: browser), seen(tab) else { return nil }
         return adapter(for: tab)
     }
 
@@ -1254,9 +1282,11 @@ final class Extensions: NSObject, ObservableObject {
     }
 
     private func activated(from old: Tab.ID?, to new: Tab.ID?, in key: UUID) {
-        guard let browser = windows[key]?.browser, let new,
-              let tab = browser.tabs.first(where: { $0.id == new }), seen(tab) else { return }
-        let previous = old.flatMap { id in browser.tabs.first { $0.id == id && seen($0) } }.map(adapter(for:))
+        guard let browser = windows[key]?.browser, let new else { return }
+        // In the row, or a peek over it.
+        func find(_ id: Tab.ID) -> Tab? { browser.tabs.first { $0.id == id } ?? browser.outside.first { $0.id == id } }
+        guard let tab = find(new), seen(tab) else { return }
+        let previous = old.flatMap(find).flatMap { seen($0) ? $0 : nil }.map(adapter(for:))
         controller.didActivateTab(adapter(for: tab), previousActiveTab: previous)
         actionsChanged += 1
     }
@@ -4198,7 +4228,10 @@ final class ExtensionTab: NSObject, WKWebExtensionTab {
     func title(for context: WKWebExtensionContext) -> String? { tab?.title }
     func url(for context: WKWebExtensionContext) -> URL? { tab?.address.map(Extensions.popped) }
     func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { !(tab?.loading ?? false) }
-    func isSelected(for context: WKWebExtensionContext) -> Bool { link != nil || tab?.id == browser?.activeID }
+    func isSelected(for context: WKWebExtensionContext) -> Bool {
+        guard link == nil else { return true }
+        return tab.map { $0.id == owner.frontTab(in: browser)?.id } ?? false
+    }
     func isPinned(for context: WKWebExtensionContext) -> Bool { tab?.pin != nil }
     func isPlayingAudio(for context: WKWebExtensionContext) -> Bool { tab?.noisy ?? false }
     func isMuted(for context: WKWebExtensionContext) -> Bool { tab?.muted ?? false }
