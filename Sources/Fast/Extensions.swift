@@ -4272,15 +4272,8 @@ final class ExtensionTab: NSObject, WKWebExtensionTab {
         }
         let here = tab.webKitOnly("Legacy WebKit extension tab", build: false)?.url ?? tab.address
         if url.scheme == Extensions.scheme, here?.scheme != Extensions.scheme || here?.host != url.host, let browser {
-            // The peek in front (`peekInFront`) has no place in the row for
-            // its swap: kept as a tab first, as its Keep does, then swapped.
-            if browser.peeking === tab, !browser.isLive(tab) {
-                browser.keepPeek()
-                for _ in 0..<40 where !browser.tabs.contains(where: { $0 === tab }) {
-                    try? await Task.sleep(for: .milliseconds(25))
-                }
-            }
-            browser.replaceBlank(tab, with: url)
+            // The peek in front (`peekInFront`) too: `cross` keeps it first.
+            browser.cross(tab, to: url)
             return
         }
         tab.go(to: url)

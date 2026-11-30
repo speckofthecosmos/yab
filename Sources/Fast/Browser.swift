@@ -4222,6 +4222,13 @@ final class Browser: NSObject, ObservableObject, Relaying {
         return tab
     }
 
+    /// `replaceBlank`, for the peek in front too: it has no place in the
+    /// row for the swap, so it is kept as a tab first, as its Keep does.
+    func cross(_ tab: Tab, to url: URL) {
+        guard peeking === tab, !isLive(tab) else { return replaceBlank(tab, with: url) }
+        keepPeek { [weak self] in self?.replaceBlank(tab, with: url) }
+    }
+
     /// A tab sent to an extension's page: a blank one given the extension's
     /// new tab page, or a website's that the extension sends to one of its
     /// own. The page needs a view built from that extension's
@@ -6861,7 +6868,7 @@ final class Browser: NSObject, ObservableObject, Relaying {
         tab.onMediaSave = { [weak self] tab, media in self?.saveMedia(media, from: tab) }
         tab.onStoreAdd = { [weak self] tab in self?.addFromStore(tab) }
         tab.onPictureCopied = { [weak self] _ in self?.announce("Text copied", mark: "text.viewfinder", feedback: .success) }
-        tab.onCross = { [weak self] tab, url in self?.replaceBlank(tab, with: url) }
+        tab.onCross = { [weak self] tab, url in self?.cross(tab, to: url) }
         tab.onSearch = { [weak self] tab, text in
             guard let self, let url = self.searchEngine.url(for: text) else { return }
             self.open(url, foreground: true, from: tab)

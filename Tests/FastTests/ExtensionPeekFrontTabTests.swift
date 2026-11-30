@@ -218,4 +218,24 @@ struct ExtensionPeekFrontTabTests {
         #expect(world.under.peek == nil)
         #expect(browser.activeID == peek.id)
     }
+
+    /// The peek's own page going to an extension's page, as a sign-in
+    /// handing back to its extension does (`Tab.go`, `onCross`): kept as a
+    /// tab, keeping its id, and that tab goes to the page.
+    @Test func thePeekGoingToAnExtensionPageKeepsItAsATab() async throws {
+        let world = try await World()
+        defer { world.tearDown() }
+        let browser = world.browser
+        let (peek, _) = try await world.peekUp()
+        let own = world.context.baseURL.appendingPathComponent("own.html")
+
+        peek.go(to: own)
+        try #require(try await Loaded.until(5) {
+            browser.tabs.contains { $0.id == peek.id && ($0.pending ?? $0.address)?.absoluteString == own.absoluteString }
+        })
+        #expect(browser.peeking == nil)
+        #expect(!browser.outside.contains { $0.id == peek.id })
+        #expect(world.under.peek == nil)
+        #expect(browser.activeID == peek.id)
+    }
 }
