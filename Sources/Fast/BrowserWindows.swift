@@ -166,6 +166,9 @@ final class BrowserWindows: ObservableObject {
 
     var browsers: [Browser] { order.compactMap { entries[$0]?.browser } }
     var normalBrowsers: [Browser] { browsers.filter { $0.windowPurpose == .normal } }
+    /// A browser window of Yab's out where the person can see it: none
+    /// while Yab is hidden for agents, or after its last window closed.
+    var anyOnScreen: Bool { !Headless.hidden && entries.values.contains { $0.window.isVisible } }
     var activeBrowser: Browser? { activeEntry?.browser }
     var activeWindow: NSWindow? { activeEntry?.window }
     /// The window last used, one put away in the Dock too: the one Show Yab
