@@ -4272,6 +4272,14 @@ final class ExtensionTab: NSObject, WKWebExtensionTab {
         }
         let here = tab.webKitOnly("Legacy WebKit extension tab", build: false)?.url ?? tab.address
         if url.scheme == Extensions.scheme, here?.scheme != Extensions.scheme || here?.host != url.host, let browser {
+            // The peek in front (`peekInFront`) has no place in the row for
+            // its swap: kept as a tab first, as its Keep does, then swapped.
+            if browser.peeking === tab, !browser.isLive(tab) {
+                browser.keepPeek()
+                for _ in 0..<40 where !browser.tabs.contains(where: { $0 === tab }) {
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+            }
             browser.replaceBlank(tab, with: url)
             return
         }
@@ -4284,6 +4292,10 @@ final class ExtensionTab: NSObject, WKWebExtensionTab {
     func activate(for context: WKWebExtensionContext) async throws {
         if let link { return link.window.makeKeyAndOrderFront(nil) }
         guard let tab, let browser else { return }
+        // The tab under the peek in front, asked for: the peek is put away,
+        // as its Close does, or the tab stays under it (`select` sees it
+        // in front already).
+        if tab.id == browser.activeID, let peek = owner.peekInFront(of: browser), peek !== tab { browser.closePeek() }
         // A tab of a space not on screen: that space first, as a click on
         // it in the tray would (Rabby bringing its welcome tab forward).
         if !browser.tabs.contains(where: { $0.id == tab.id }), let space = browser.spaceHolding(tab.id) {
@@ -4298,6 +4310,9 @@ final class ExtensionTab: NSObject, WKWebExtensionTab {
     func close(for context: WKWebExtensionContext) async throws {
         if let link { return link.close() }
         guard let tab, let browser else { return }
+        // A peek, in front or waiting over its tab: put away, as a page's
+        // window.close() puts it away.
+        if browser.closePeekTab(tab) { return }
         if browser.tabs.contains(where: { $0.id == tab.id }) { return browser.close(tab) }
         guard browser.parked.values.contains(where: { $0.tabs.contains { $0.id == tab.id } }) else { return }
         if tab.pin != nil || tab.kept {
