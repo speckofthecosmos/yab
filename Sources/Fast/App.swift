@@ -883,11 +883,12 @@ private struct HoardPlace: View {
 
 /// The address field, told whether the put-away column is out over the
 /// page: with no tab in front the field moves aside for it as for the
-/// docked one, and back when it goes. It watches the card itself
-/// (SidePeek), which the window's view doesn't, so the column coming out
-/// lays out the field again, not the whole window.
+/// docked one, and back when it goes. It watches what the column's view
+/// says once it has slid (FieldPeek), which nothing else watches, so the
+/// column coming out lays out the field again, not the whole window, and
+/// never with the card's state from before the change.
 private struct FieldBesidePeek<Content: View>: View {
-    @ObservedObject var peek: SidePeek
+    @ObservedObject var peek: FieldPeek
     @ViewBuilder let content: (Bool) -> Content
 
     var body: some View { content(peek.out) }
@@ -1754,7 +1755,7 @@ struct ContentView: View {
                     // Raycast's window. A 0.22 s fade in read as slowness
                     // (row 1091). Held at nil, so a change made inside
                     // another animation is not faded either.
-                    FieldBesidePeek(peek: browser.peek) { peeking in
+                    FieldBesidePeek(peek: browser.fieldPeek) { peeking in
                         GeometryReader { space in field(in: space.size, peeking: peeking) }
                     }
                         .animation(nil, value: browser.fieldShowing)

@@ -15,6 +15,33 @@ final class SidePeek: ObservableObject {
     var sliding = false
 }
 
+/// Whether the put-away column is out over the page as a card, for the
+/// address field with no tab in front, which moves aside for it. Told by
+/// the column's view as it slides (ColumnView.slide), a turn later, and
+/// watched by the field alone. Watching SidePeek, the field read it inside
+/// the change, where the column's own host made the window's run again
+/// with the value from before it: the box stood beside a card already
+/// gone, and over one come out, or stayed where it was (2026-12-01).
+@MainActor
+final class FieldPeek: ObservableObject {
+    @Published private(set) var out = false
+    private var asked = false
+
+    /// The column's state as it stands once this turn is over.
+    func follow(_ column: ColumnView) {
+        guard !asked else { return }
+        asked = true
+        DispatchQueue.main.async { [weak self, weak column] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.asked = false
+                let now = column?.cardOut ?? false
+                if self.out != now { self.out = now }
+            }
+        }
+    }
+}
+
 /// The put-away strip out over the page, and how it looks while it is out
 /// of its place (Browser.stripPeek, stripCard), with the tabs across the
 /// top. Its own object for the same reason as SidePeek: as two of the
@@ -347,6 +374,9 @@ final class ColumnView: NSView {
 
     /// Out and in a window: its rows are on screen.
     var shown: Bool { out == true && window != nil }
+
+    /// Out over the page as a card: slid out while the column is put away.
+    var cardOut: Bool { out == true && browser?.prefs.sideShut == true }
 
     /// Rows of the column, in its SwiftUI space, gone to dust over it.
     func dust(_ rows: [DustRow], renaming: Bool = false) -> Bool {
@@ -761,6 +791,8 @@ final class ColumnView: NSView {
         defer {
             let changed = out != now
             out = now
+            // The field moves aside from here, with the column's own value.
+            browser?.fieldPeek.follow(self)
             if changed {
                 Lights.rows(in: self).forEach { $0.columnVisibilityChanged(now) }
                 if !now {

@@ -948,6 +948,10 @@ final class Browser: NSObject, ObservableObject, Relaying {
     /// The column out over the page as a card, and its look: watched by
     /// the column and the downloads button, not by the whole window.
     let peek = SidePeek()
+    /// The card out as the column's view last slid it, a turn later: what
+    /// the address field moves aside for with no tab in front, watched by
+    /// the field alone.
+    let fieldPeek = FieldPeek()
     /// The column is out over the page as a card, while it is put away.
     var sidePeek: Bool {
         get { peek.out }

@@ -222,6 +222,44 @@ struct EmptyWindowFieldTests {
         #expect(middle(back), "the card gone, the box is back in the window's middle: \(back)")
     }
 
+    /// The field hears of the card from the column's view once it has slid,
+    /// a turn after the change and never inside it: read inside it, it got
+    /// the card's state from before, and stood beside a card already gone
+    /// and over one come out. Docked from out over the page, the card no
+    /// longer counts.
+    @Test func theFieldHearsOfTheCardFromTheColumnOnceItHasSlid() async throws {
+        let fixture = try Fixture(shut: true)
+        defer { fixture.close() }
+        let browser = fixture.browser
+        let middle: (CGRect) -> Bool = { abs($0.midX - fixture.width / 2) < 1 }
+        _ = try await fixture.box(until: middle)
+        let column = try #require(browser.column, "the column's view is in the window")
+        func turn() async {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { done.resume() }
+            }
+        }
+        for round in 1...4 {
+            for out in [true, false] {
+                Brim.bring(browser, out: out)
+                #expect(column.cardOut == out, "round \(round): the column slid in the change")
+                #expect(browser.fieldPeek.out == !out, "round \(round): the field is told after the change, not in it")
+                await turn()
+                #expect(browser.fieldPeek.out == out, "round \(round): the field is told on the next turn")
+            }
+        }
+        Brim.bring(browser, out: true)
+        await turn()
+        try #require(browser.fieldPeek.out)
+        browser.prefs.sideShut = false
+        browser.sidePeek = false
+        fixture.host.layoutSubtreeIfNeeded()
+        let side = browser.sideShown
+        let docked = try await fixture.box(until: { $0.minX >= side + Omnibox.margin - 0.5 && !browser.fieldPeek.out })
+        #expect(!browser.fieldPeek.out, "docked, the column is no card")
+        #expect(docked.minX >= side + Omnibox.margin - 0.5, "the box stands beside the docked column: \(docked)")
+    }
+
     @Test func aPageInFrontKeepsTheBoxInTheWindowsMiddle() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
