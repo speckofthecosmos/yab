@@ -242,6 +242,12 @@ struct Omnibox: View {
     /// The least room between the field and the page's sides.
     static let margin: CGFloat = 16
 
+    /// The narrowest the box gets beside the column in an empty window,
+    /// where it narrows to the room left instead of standing over the
+    /// column: still a short address and its rows' titles. Only a window
+    /// narrower than the column and this together lets it over the column.
+    static let least: CGFloat = 240
+
     /// Where the field's top edge stands in a space this tall: the existing
     /// 18% position through 1050 points, then half of any extra height below
     /// its 189-point anchor. In a window too short for that,

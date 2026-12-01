@@ -241,30 +241,34 @@ struct ChatEmptyWindowTests {
     }
 
     @Test(arguments: [false, true])
-    func emptyWindowFieldRoomClearsChatWhenBothFitAndStaysInWindowWhenNarrower(chatLeads: Bool) {
+    func emptyWindowFieldRoomClearsChatAndColumnAndNarrowsTheBox(chatLeads: Bool) {
         let margins = EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
         let chatRoom: CGFloat = 336
+        let column: CGFloat = 220
 
-        // 960pt: empty card is narrower than the box, but the window can
-        // hold both the box and the chat column without overlap.
+        // 960pt: the room left beside the chat and the column is narrower
+        // than the compact box. The box narrows to it and covers neither.
         let (lead960, trail960) = ContentView.emptyWindowFieldRoom(
-            in: 960, side: chatLeads ? 0 : 220, far: chatLeads ? 220 : 0,
+            in: 960, side: chatLeads ? 0 : column, far: chatLeads ? column : 0,
             margins: margins, chatRoom: chatRoom, chatLeads: chatLeads
         )
         if chatLeads {
             #expect(lead960 >= margins.leading + chatRoom, "box clears leading chat column")
+            #expect(trail960 >= column, "box clears the column of tabs")
         } else {
             #expect(trail960 >= margins.trailing + chatRoom, "box clears trailing chat column")
+            #expect(lead960 >= column, "box clears the column of tabs")
         }
-        #expect(lead960 >= 0 && trail960 >= 0)
-        #expect(960 - lead960 - trail960 >= Omnibox.compactWidth + 2 * Omnibox.margin)
+        #expect(960 - lead960 - trail960 >= Omnibox.least + 2 * Omnibox.margin)
 
-        // 780pt: narrower than chat + compact box; stays inside [0, 780].
+        // 780pt: too narrow for even the least box beside both: the chat
+        // gives way, the column never does.
         let (lead780, trail780) = ContentView.emptyWindowFieldRoom(
-            in: 780, side: chatLeads ? 0 : 220, far: chatLeads ? 220 : 0,
+            in: 780, side: chatLeads ? 0 : column, far: chatLeads ? column : 0,
             margins: margins, chatRoom: chatRoom, chatLeads: chatLeads
         )
         #expect(lead780 >= 0 && trail780 >= 0)
-        #expect(lead780 + trail780 <= 780 - Omnibox.compactWidth - 2 * Omnibox.margin + 0.5)
+        #expect(chatLeads ? trail780 >= column : lead780 >= column, "box clears the column of tabs")
+        #expect(abs(780 - lead780 - trail780 - (Omnibox.least + 2 * Omnibox.margin)) < 0.5)
     }
 }

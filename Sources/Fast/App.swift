@@ -881,6 +881,18 @@ private struct HoardPlace: View {
     }
 }
 
+/// The address field, told whether the put-away column is out over the
+/// page: with no tab in front the field moves aside for it as for the
+/// docked one, and back when it goes. It watches the card itself
+/// (SidePeek), which the window's view doesn't, so the column coming out
+/// lays out the field again, not the whole window.
+private struct FieldBesidePeek<Content: View>: View {
+    @ObservedObject var peek: SidePeek
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View { content(peek.out) }
+}
+
 /// A part of the window that draws from the tab in front, made a view of its
 /// own so that what it reads is its body's and not the window's: a switch
 /// or a navigation runs this again, not the whole window's body
@@ -1612,8 +1624,8 @@ struct ContentView: View {
     /// The address field: raised over a page by ⌘L or ⌘T, and standing on
     /// its own whenever no tab is in front.
     @ViewBuilder
-    private func field(in space: CGSize) -> some View {
-            let (lead, trail) = fieldRoom(in: space.width)
+    private func field(in space: CGSize, peeking: Bool) -> some View {
+            let (lead, trail) = fieldRoom(in: space.width, peeking: peeking)
             Omnibox(browser: browser, inset: lead, trail: trail,
                     pageTop: band + shelfRoom + margins.top + barHeight, pageBottom: margins.bottom)
                 // Keep the native editor and glass prepared with the window.
@@ -1637,14 +1649,19 @@ struct ContentView: View {
     /// The field can overlap the column, so its width never pushes it away
     /// from the window's middle. One exception: with no tab in front the
     /// empty state is all there is beside the column, and the field
-    /// centers in the room the column leaves it (#1008), where the
-    /// window's middle stood the box over the chat's own field.
-    private func fieldRoom(in width: CGFloat) -> (CGFloat, CGFloat) {
+    /// centers in the room the column and the chat leave it (#1008),
+    /// where the window's middle stood the box over the chat's own field
+    /// and over the column's rows, their close buttons out of reach under
+    /// it. The column put away and brought out over the page counts too,
+    /// while it is out (`peeking`).
+    private func fieldRoom(in width: CGFloat, peeking: Bool) -> (CGFloat, CGFloat) {
         guard browser.splitShown, let id = browser.activeID, let half = browser.splitBook.frames[id], width > 0 else {
-            guard browser.chatOpen, browser.active == nil, width > 0 else { return (0, 0) }
-            let room = ChatRoom.room(DevRoom.Rim(card: laid), width: chatShown)
-            let side = browser.flank == .left ? browser.sideShown : 0
-            let far = browser.flank == .left ? 0 : browser.sideShown
+            guard browser.active == nil, width > 0 else { return (0, 0) }
+            let room = browser.chatOpen ? ChatRoom.room(DevRoom.Rim(card: laid), width: chatShown) : 0
+            let column = Self.columnRoom(sidebar: browser.prefs.sidebar, shown: browser.sideShown,
+                                         peeking: peeking, width: browser.prefs.sideWidth)
+            let side = browser.flank == .left ? column : 0
+            let far = browser.flank == .left ? 0 : column
             return Self.emptyWindowFieldRoom(in: width, side: side, far: far, margins: margins,
                                              chatRoom: room, chatLeads: browser.chatLeads)
         }
@@ -1654,22 +1671,41 @@ struct ContentView: View {
         return (lead, max(0, width - lead - need))
     }
 
-    /// Empty-window field insets beside an open chat column: center in the
-    /// remaining empty card when it holds the compact box width, keep the
-    /// chat column clear while the rest of the window still fits it, and
-    /// keep the box inside the window when the window is narrower than both.
+    /// Empty-window field insets: the column's (`side` on the leading edge,
+    /// `far` on the trailing one), the page's margins and the open chat's
+    /// room (zero when it is closed). The box centers in what is left and
+    /// narrows to fit it (Omnibox.width) rather than standing over the
+    /// column or the chat. Only a window too narrow for even the least box
+    /// (Omnibox.least) takes room back for it, the chat's first, then the
+    /// column's, and never more than the box needs.
     static func emptyWindowFieldRoom(in width: CGFloat, side: CGFloat, far: CGFloat,
                                      margins: EdgeInsets, chatRoom: CGFloat, chatLeads: Bool) -> (CGFloat, CGFloat) {
-        let lead = side + margins.leading + (chatLeads ? chatRoom : 0)
-        let trail = far + margins.trailing + (chatLeads ? 0 : chatRoom)
-        let need = Omnibox.compactWidth + 2 * Omnibox.margin
-        guard width - lead - trail < need else { return (lead, trail) }
-        if chatLeads {
-            let keptLead = max(0, min(lead, width - need))
-            return (keptLead, max(0, width - keptLead - need))
+        var lead = side + margins.leading + (chatLeads ? chatRoom : 0)
+        var trail = far + margins.trailing + (chatLeads ? 0 : chatRoom)
+        var short = Omnibox.least + 2 * Omnibox.margin - (width - lead - trail)
+        func give(_ inset: inout CGFloat, atMost most: CGFloat) {
+            let given = max(0, min(short, most, inset))
+            inset -= given
+            short -= given
         }
-        let keptTrail = max(0, min(trail, width - need))
-        return (max(0, width - keptTrail - need), keptTrail)
+        if chatLeads { give(&lead, atMost: chatRoom) } else { give(&trail, atMost: chatRoom) }
+        if side >= far {
+            give(&lead, atMost: .infinity)
+            give(&trail, atMost: .infinity)
+        } else {
+            give(&trail, atMost: .infinity)
+            give(&lead, atMost: .infinity)
+        }
+        return (lead, trail)
+    }
+
+    /// How much of the window's width the column takes from the field
+    /// with no tab in front: its place while docked, and the card's width
+    /// while it is put away and out over the page (as the middle button
+    /// reads it); none with the tabs across the top.
+    static func columnRoom(sidebar: Bool, shown: CGFloat, peeking: Bool, width: CGFloat) -> CGFloat {
+        guard sidebar else { return 0 }
+        return peeking ? max(shown, Metrics.floatInset + width) : shown
     }
 
     /// The panels. All the same kind of thing, so they are built the same way.
@@ -1718,7 +1754,9 @@ struct ContentView: View {
                     // Raycast's window. A 0.22 s fade in read as slowness
                     // (row 1091). Held at nil, so a change made inside
                     // another animation is not faded either.
-                    GeometryReader { space in field(in: space.size) }
+                    FieldBesidePeek(peek: browser.peek) { peeking in
+                        GeometryReader { space in field(in: space.size, peeking: peeking) }
+                    }
                         .animation(nil, value: browser.fieldShowing)
                         .zIndex(1)
                 }
