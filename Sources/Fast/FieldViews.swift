@@ -648,153 +648,34 @@ struct FieldFoot: View {
     static let room: CGFloat = 50
     static let pill: CGFloat = 34
 
+    /// How much of the foot says itself in words. Beside the column and
+    /// the chat the box narrows as far as Omnibox.least, too narrow for
+    /// all of them, and none of its buttons shrinks: so the foot drops the
+    /// words it needs least first, Invite a Friend's (its mark stays),
+    /// then those of the pill's buttons after what Return does, then that
+    /// one's own (their keys stay), and has them back when there is room.
+    /// A button's name stays in its tip and for VoiceOver.
+    enum Words: Int, Comparable {
+        /// All of them.
+        case all
+        /// The pill's: Invite a Friend is its mark.
+        case pill
+        /// What Return does: the rest of the pill is its keys.
+        case primary
+        /// None: marks and keys.
+        case keys
+
+        static func < (a: Words, b: Words) -> Bool { a.rawValue < b.rawValue }
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
-            HStack(spacing: 8) {
-                if menu {
-                    Button { browser.showAbout() } label: { Symbol("menu.bars", size: 12) }
-                        .buttonStyle(FootButton(strong: false, round: true))
-                        .focusable(false)
-                        .padding(2)
-                        .background { FieldGlass(shape: Circle()) }
-                        .fixedSize()
-                        .keyTip("About Menu", keys: aboutKey.keys?.text, side: .above)
-                        .accessibilityLabel("About Menu")
-                        .background(ClickZone(away: query.away))
-                        // The menu stands where it is: glass over glass.
-                        .opacity(query.choosingAbout && query.acting != nil ? 0 : 1)
-                    // Invite a Friend, beside it on the same glass: words,
-                    // not a badge (Invites.swift, Settings › Invite Friends).
-                    Button {
-                        browser.close()
-                        Command.invite.run(in: browser)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Symbol("brand.blobplus", size: 13)
-                            Text("Invite a Friend")
-                        }
-                    }
-                    .buttonStyle(FootButton(strong: true))
-                    .focusable(false)
-                    .padding(2)
-                    .background { FieldGlass(shape: Capsule()) }
-                    .fixedSize()
-                    .keyTip("Invite a Friend")
-                    .accessibilityLabel("Invite a Friend")
-                    .opacity(query.choosingAbout && query.acting != nil ? 0 : 1)
-                }
-                if let place {
-                    // What is chosen is said on the same glass as the
-                    // place's name, as a launcher says it: over the rows it
-                    // was words on whatever passed under.
-                    Button { _ = browser.leavePlace() } label: {
-                        HStack(spacing: 6) {
-                            Symbol(place.symbol, size: 10)
-                            Text(place.title)
-                                .fixedSize()
-                            if let detail {
-                                Text(detail)
-                                    .foregroundStyle(Palette.muted)
-                                    .lineLimit(1)
-                            }
-                            if let target { PlaceTargetView(target: target) }
-                        }
-                    }
-                    .buttonStyle(FootButton(strong: true))
-                    .focusable(false)
-                    .padding(2)
-                    .background { FieldGlass(shape: Capsule()) }
-                    // Its own width, until the pill at the right leaves
-                    // less: then what it says is cut short, and the card
-                    // keeps its width (#173, a sentence-long upload box
-                    // pushed it past the window).
-                    .fixedSize(horizontal: false, vertical: true)
-                    .layoutPriority(1)
-                    .keyTip("Back")
-                } else if let scope {
-                    Button { _ = browser.leaveScope(restoring: true) } label: {
-                        HStack(spacing: 6) {
-                            Mark(icon: scope.icon, letter: scope.letter, size: 14)
-                            Text(scope.name)
-                        }
-                    }
-                    .buttonStyle(FootButton(strong: true))
-                    .focusable(false)
-                    .padding(2)
-                    .background { FieldGlass(shape: Capsule()) }
-                    .fixedSize()
-                    .keyTip("Back")
-                } else if shy, browser.privateLeavable {
-                    // Private, as a site's name is: pressed, the way back.
-                    Button { _ = browser.leavePrivate() } label: {
-                        HStack(spacing: 6) {
-                            Symbol("incognito", size: 10)
-                            Text("Private")
-                        }
-                    }
-                    .buttonStyle(FootButton(strong: true))
-                    .focusable(false)
-                    .padding(2)
-                    .background { FieldGlass(shape: Capsule()) }
-                    .fixedSize()
-                    .keyTip("Back")
-                } else if shy {
-                    // Over a private page's address: said, not pressed,
-                    // nothing to go back to.
-                    HStack(spacing: 6) {
-                        Symbol("incognito", size: 10)
-                        Text("Private")
-                    }
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(Palette.muted)
-                    .padding(.horizontal, 12)
-                    .frame(height: FieldFoot.pill - 4)
-                    .padding(2)
-                    .background { FieldGlass(shape: Capsule()) }
-                    .fixedSize()
-                } else if let detail {
-                    Text(detail)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(Palette.muted)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                // ⌘K's list stands where the pill is: glass over glass would
-                // show the pill's words through the list's.
-                if let editor = query.edit?.passwordEditor {
-                    PasswordEditFoot(browser: browser, model: editor.model)
-                } else if let primary, query.acting == nil || query.choosingModel || query.choosingFilter || query.choosingAbout {
-                    HStack(spacing: 0) {
-                        Button { _ = browser.runPrimary() } label: { FieldFoot.label(primary, primaryKeys) }
-                            .buttonStyle(FootButton(strong: true, danger: danger))
-                            .focusable(false)
-                        ForEach(featured) { action in
-                            Button { _ = browser.runAction(action.id) } label: {
-                                FieldFoot.label(action.title, action.shownKeys)
-                            }
-                                .buttonStyle(FootButton(strong: false))
-                                .focusable(false)
-                        }
-                        if query.edit != nil {
-                            // Writing a row: the other way out of it.
-                            Button { browser.cancelEdit() } label: { FieldFoot.label("Cancel", "esc") }
-                                .buttonStyle(FootButton(strong: true))
-                                .focusable(false)
-                        } else if more {
-                            // Available but quieter than what Return does.
-                            Button { browser.showActions() } label: { FieldFoot.label("Actions", actionsKey.keys?.text ?? "") }
-                                .buttonStyle(FootButton(strong: false))
-                                .focusable(false)
-                                .keyTip("Actions")
-                        }
-                    }
-                    .padding(2)
-                    .background { FieldGlass(shape: Capsule()) }
-                    .fixedSize()
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                        if query.answering, query.footPill != width { query.footPill = width }
-                    }
-                }
+            // In as many words as the card has room for (Words).
+            ViewThatFits(in: .horizontal) {
+                row(.all)
+                row(.pill)
+                row(.primary)
+                row(.keys)
             }
             .frame(height: Self.pill)
             .padding(.horizontal, 8)
@@ -825,6 +706,182 @@ struct FieldFoot: View {
             }
         }
         .animation(query.acting == nil ? Motion.depart : Motion.arrive, value: query.acting != nil)
+    }
+
+    /// The foot's one line, saying this much of itself in words.
+    private func row(_ words: Words) -> some View {
+        HStack(spacing: 8) {
+            if menu {
+                Button { browser.showAbout() } label: { Symbol("menu.bars", size: 12) }
+                    .buttonStyle(FootButton(strong: false, round: true))
+                    .focusable(false)
+                    .padding(2)
+                    .background { FieldGlass(shape: Circle()) }
+                    .fixedSize()
+                    .keyTip("About Menu", keys: aboutKey.keys?.text, side: .above)
+                    .accessibilityLabel("About Menu")
+                    .background(ClickZone(away: query.away))
+                    // The menu stands where it is: glass over glass.
+                    .opacity(query.choosingAbout && query.acting != nil ? 0 : 1)
+                // Invite a Friend, beside it on the same glass: words,
+                // not a badge (Invites.swift, Settings › Invite Friends).
+                // Where the card has no room for them, its mark on a
+                // circle, as the menu's is.
+                Button {
+                    browser.close()
+                    Command.invite.run(in: browser)
+                } label: {
+                    HStack(spacing: 6) {
+                        Symbol("brand.blobplus", size: 13)
+                        if words == .all { Text("Invite a Friend") }
+                    }
+                }
+                .buttonStyle(FootButton(strong: true, round: words > .all))
+                .focusable(false)
+                .padding(2)
+                .background { FieldGlass(shape: Capsule()) }
+                .fixedSize()
+                .keyTip("Invite a Friend")
+                .accessibilityLabel("Invite a Friend")
+                .opacity(query.choosingAbout && query.acting != nil ? 0 : 1)
+            }
+            if let place {
+                // What is chosen is said on the same glass as the
+                // place's name, as a launcher says it: over the rows it
+                // was words on whatever passed under.
+                Button { _ = browser.leavePlace() } label: {
+                    HStack(spacing: 6) {
+                        Symbol(place.symbol, size: 10)
+                        Text(place.title)
+                            .fixedSize()
+                        if let detail {
+                            Text(detail)
+                                .foregroundStyle(Palette.muted)
+                                .lineLimit(1)
+                        }
+                        if let target { PlaceTargetView(target: target) }
+                    }
+                }
+                .buttonStyle(FootButton(strong: true))
+                .focusable(false)
+                .padding(2)
+                .background { FieldGlass(shape: Capsule()) }
+                // Its own width, until the pill at the right leaves
+                // less: then what it says is cut short, and the card
+                // keeps its width (#173, a sentence-long upload box
+                // pushed it past the window).
+                .fixedSize(horizontal: false, vertical: true)
+                // Weighed cut short (the foot's words are chosen by the
+                // row's ideal width): a long choice gives way before the
+                // pill drops a word.
+                .frame(idealWidth: 0)
+                .layoutPriority(1)
+                .keyTip("Back")
+            } else if let scope {
+                Button { _ = browser.leaveScope(restoring: true) } label: {
+                    HStack(spacing: 6) {
+                        Mark(icon: scope.icon, letter: scope.letter, size: 14)
+                        Text(scope.name)
+                    }
+                }
+                .buttonStyle(FootButton(strong: true))
+                .focusable(false)
+                .padding(2)
+                .background { FieldGlass(shape: Capsule()) }
+                .fixedSize()
+                .keyTip("Back")
+            } else if shy, browser.privateLeavable {
+                // Private, as a site's name is: pressed, the way back.
+                Button { _ = browser.leavePrivate() } label: {
+                    HStack(spacing: 6) {
+                        Symbol("incognito", size: 10)
+                        Text("Private")
+                    }
+                }
+                .buttonStyle(FootButton(strong: true))
+                .focusable(false)
+                .padding(2)
+                .background { FieldGlass(shape: Capsule()) }
+                .fixedSize()
+                .keyTip("Back")
+            } else if shy {
+                // Over a private page's address: said, not pressed,
+                // nothing to go back to.
+                HStack(spacing: 6) {
+                    Symbol("incognito", size: 10)
+                    Text("Private")
+                }
+                .font(.system(size: 13.5))
+                .foregroundStyle(Palette.muted)
+                .padding(.horizontal, 12)
+                .frame(height: FieldFoot.pill - 4)
+                .padding(2)
+                .background { FieldGlass(shape: Capsule()) }
+                .fixedSize()
+            } else if let detail {
+                Text(detail)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                    // Weighed cut short, as a place's choice is.
+                    .frame(idealWidth: 0)
+            }
+            Spacer(minLength: 0)
+            // ⌘K's list stands where the pill is: glass over glass would
+            // show the pill's words through the list's.
+            if let editor = query.edit?.passwordEditor {
+                PasswordEditFoot(browser: browser, model: editor.model)
+            } else if let primary, query.acting == nil || query.choosingModel || query.choosingFilter || query.choosingAbout {
+                HStack(spacing: 0) {
+                    pillButton(primary, primaryKeys, worded: words <= .primary, strong: true, danger: danger) {
+                        _ = browser.runPrimary()
+                    }
+                    ForEach(featured) { action in
+                        pillButton(action.title, action.shownKeys, worded: words <= .pill, strong: false) {
+                            _ = browser.runAction(action.id)
+                        }
+                    }
+                    if query.edit != nil {
+                        // Writing a row: the other way out of it.
+                        pillButton("Cancel", "esc", worded: words <= .pill, strong: true) { browser.cancelEdit() }
+                    } else if more {
+                        // Available but quieter than what Return does.
+                        pillButton("Actions", actionsKey.keys?.text ?? "", worded: words <= .pill, strong: false,
+                                   tipped: true) { browser.showActions() }
+                    }
+                }
+                .padding(2)
+                .background { FieldGlass(shape: Capsule()) }
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    if query.answering, query.footPill != width { query.footPill = width }
+                }
+            }
+        }
+    }
+
+    /// One of the pill's buttons: its words and the keys that press it,
+    /// or, where the foot has no room for its words (Words), its keys
+    /// alone, named in its tip and for VoiceOver. One with no keys keeps
+    /// its words. `tipped`: its tip even with its words showing.
+    private func pillButton(_ title: String, _ keys: String, worded: Bool, strong: Bool, danger: Bool = false,
+                            tipped: Bool = false, action: @escaping () -> Void) -> some View {
+        let bare = !worded && !keys.isEmpty
+        return Button(action: action) {
+            if bare {
+                HStack {
+                    KeyGlyphs(keys: keys, size: 13.5, tint: nil, rest: 0.6)
+                        .transaction { $0.animation = nil }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(title)
+            } else {
+                FieldFoot.label(title, keys)
+            }
+        }
+        .buttonStyle(FootButton(strong: strong, danger: danger, bare: bare))
+        .focusable(false)
+        .keyTip(bare || tipped ? title : "")
     }
 
     /// A button's words and the keys that press it, as every button in
@@ -903,6 +960,9 @@ struct FootButton: ButtonStyle {
     /// The act on rows picked together: its words in the red of what
     /// cannot be undone (ButtonCSS.danger).
     var danger = false
+    /// Its keys alone, with no words: as far in from its leading end as
+    /// the last plate is from its trailing one.
+    var bare = false
 
     /// A key's plate in the foot: the capsule less 5 above and below.
     static let plate: CGFloat = FieldFoot.pill - 4 - 2 * 5
@@ -910,7 +970,7 @@ struct FootButton: ButtonStyle {
     static let end: CGFloat = 7
 
     func makeBody(configuration: Configuration) -> some View {
-        Face(configuration: configuration, strong: strong, round: round, danger: danger)
+        Face(configuration: configuration, strong: strong, round: round, danger: danger, bare: bare)
     }
 
     private struct Face: View {
@@ -918,6 +978,7 @@ struct FootButton: ButtonStyle {
         let strong: Bool
         let round: Bool
         let danger: Bool
+        let bare: Bool
         @State private var hovering = false
         @Environment(\.accessibilityReduceMotion) private var still
 
@@ -935,7 +996,7 @@ struct FootButton: ButtonStyle {
                         // from the words, which stand 12 in.
                         .environment(\.keyPlate, KeyPlate(height: FootButton.plate, pull: 12 - FootButton.end, lead: 2))
                         .padding(.trailing, 12)
-                        .modifier(LeadingRoom(padding: 14))
+                        .modifier(LeadingRoom(padding: bare ? FootButton.end : 14))
                         .frame(height: FieldFoot.pill - 4)
                 }
             }

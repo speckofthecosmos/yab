@@ -98,6 +98,74 @@ struct EmptyWindowFieldTests {
         #expect(abs((at.lowerBound + at.upperBound) / 2 - 449) < 0.5)
     }
 
+    // MARK: the box's foot
+
+    /// The box's foot in a card this wide, as the plain field has it with
+    /// an address typed: About and Invite a Friend at its left (or a
+    /// place's name and what is chosen in it), what Return does and
+    /// Actions at its right. Its width as laid out, which runs past the
+    /// card's when its parts can't shrink to it, and its right pill's, as
+    /// the pill says it while answering (Query.footPill).
+    private func foot(in card: CGFloat, place: FieldPlace? = nil,
+                      detail: String? = nil) async throws -> (width: CGFloat, pill: CGFloat) {
+        try #require(Store.testing && Store.unitTests && Store.settings !== UserDefaults.standard)
+        _ = NSApplication.shared
+        let browser = Browser(windowID: UUID())
+        let query = browser.query
+        query.answering = true
+        let foot = FieldFoot(browser: browser, query: query, place: place, menu: place == nil,
+                             detail: detail, primary: "Open in New Tab", featured: [], more: true)
+        let host = NSHostingView(rootView: foot.frame(width: card))
+        let window = NSWindow(contentRect: NSRect(x: -8000, y: -8000, width: card, height: FieldFoot.room),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+            browser.letGo()
+            browser.dozing?.invalidate(); browser.stuck.timer?.invalidate(); browser.pressure?.cancel()
+            if let id = browser.windowID {
+                try? FileManager.default.removeItem(at: Store.file("session-window-\(id.uuidString).json"))
+            }
+        }
+        let width = NSHostingController(rootView: foot)
+            .sizeThatFits(in: CGSize(width: card, height: FieldFoot.room)).width
+        for _ in 0..<100 where query.footPill == 0 {
+            window.layoutIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return (width, try #require(query.footPill > 0 ? query.footPill : nil, "the pill was never laid out"))
+    }
+
+    /// Beside the column and the chat the box narrows to the least, and
+    /// its foot with it: About, Invite a Friend, Open in New Tab and
+    /// Actions in words, none of which shrinks, ran past the card's edge.
+    @Test func theFootFitsTheLeastBox() async throws {
+        let least = try await foot(in: Omnibox.least)
+        #expect(least.width <= Omnibox.least + 0.5, "the foot stays inside the card: \(least.width) in \(Omnibox.least)")
+    }
+
+    /// The foot says less only where the card is too narrow for its
+    /// words: in the box at its own width they are all there.
+    @Test func theFootsWordsComeBackWithRoom() async throws {
+        let least = try await foot(in: Omnibox.least)
+        let full = try await foot(in: Metrics.fieldWidth)
+        #expect(full.width <= Metrics.fieldWidth + 0.5)
+        #expect(full.pill > least.pill, "the pill says Open in New Tab and Actions in words with room: \(full.pill) and \(least.pill)")
+    }
+
+    /// What is chosen in a place is cut short to fit, as before (#173): a
+    /// long one never costs the pill its words in the box at its width.
+    @Test func aLongChoiceInAPlaceKeepsThePillsWords() async throws {
+        let short = try await foot(in: Metrics.fieldWidth, place: .clipboard, detail: "A line")
+        let long = try await foot(in: Metrics.fieldWidth, place: .clipboard,
+                                  detail: String(repeating: "A sentence-long choice, cut short to fit. ", count: 6))
+        #expect(long.width <= Metrics.fieldWidth + 0.5)
+        #expect(abs(long.pill - short.pill) < 0.5, "the pill keeps its words: \(long.pill) and \(short.pill)")
+    }
+
     // MARK: the real window
 
     /// The real window body off screen, as ChatEmptyWindowTests lays it
