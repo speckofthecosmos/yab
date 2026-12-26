@@ -42,6 +42,9 @@ final class NativeControl {
     private var closeSteps: [String: UUID] = [:]
     private var nestWatches: [UUID: [AnyCancellable]] = [:]
     private var mailOwners: [String: UUID] = [:]
+    /// An undo the person asks for (the corner's Undo, ⌘Z), under way: what
+    /// is hidden from AI is theirs to put back.
+    private var byPerson = false
     /// The folder a live.add or live.follow_repo made or found, by operation.
     private var liveMade: [String: UUID] = [:]
     private var zoomWatch: AnyCancellable?
@@ -215,30 +218,38 @@ final class NativeControl {
         let tab = (browser.tabs + browser.parkedTabs).first { $0.id.uuidString == id || Bench.short($0) == id }
         let why = browser.whyHiddenFromAI(tab)
         guard let tab, why != .privateTab else { throw NativeFailure("not_found", "No such tab") }
-        if let told = why?.told { throw NativeFailure("hidden_from_ai", told) }
+        if !byPerson, let told = why?.told { throw NativeFailure("hidden_from_ai", told) }
         return tab
     }
+
+    /// Hidden from AI by the person's choice, and this is an agent's to hear.
+    private func hidden(_ tab: Tab, _ browser: Browser) -> Bool { !byPerson && browser.whyHiddenFromAI(tab)?.chosen == true }
 
     private func space(_ id: String, browser: Browser) throws -> Space {
         guard let id = UUID(uuidString: id), let space = browser.spaces.first(where: { $0.id == id }) else { throw NativeFailure("not_found", "No such space") }
         return space
     }
 
-    /// A folder of the space on screen, a folder in a folder included: the
-    /// ones the column lists (Browser.nests), by the folderId tabs carry.
     /// What tabs.move takes: the tabs named, or every tab under the folder
     /// named when no tabs are.
     private func moving(_ arguments: [String: NativeValue], browser: Browser) throws -> [Tab] {
         if arguments["tabs"] == nil, let id = string(arguments["folder"]) {
-            let inside = browser.tabs(in: try folder(id, browser: browser))
-            guard !inside.contains(where: { browser.whyHiddenFromAI($0)?.chosen == true }) else {
-                throw NativeFailure("hidden_from_ai", "This folder holds a page the person hides from AI, so an agent can't move it whole. Move its other tabs by their ids")
-            }
-            return inside
+            return try whole(id, "move it whole", browser: browser)
         }
         return try strings(arguments["tabs"]).map { try tab($0, browser: browser) }
     }
 
+    /// Every tab under a folder, for a change to it that reaches them all.
+    private func whole(_ id: String, _ change: String, browser: Browser) throws -> [Tab] {
+        let inside = browser.tabs(in: try folder(id, browser: browser))
+        guard !inside.contains(where: { hidden($0, browser) }) else {
+            throw NativeFailure("hidden_from_ai", "This folder holds a page the person hides from AI, so an agent can't \(change). Move its other tabs by their ids")
+        }
+        return inside
+    }
+
+    /// A folder of the space on screen, a folder in a folder included: the
+    /// ones the column lists (Browser.nests), by the folderId tabs carry.
     private func folder(_ id: String, browser: Browser) throws -> Nest {
         guard let wanted = UUID(uuidString: id), let nest = browser.nests.first(where: { $0.id == wanted }) else {
             throw NativeFailure("not_found", "No such folder in the current space; folderId comes from native_context's tabs or folders")
@@ -417,7 +428,7 @@ final class NativeControl {
         guard !MailPage.isMail(tab.pending ?? tab.address) else {
             throw NativeFailure("unsupported", "Use Mail's own Pin or Unpin control; it also changes Mail's door")
         }
-        guard browser.partner(of: tab)?.shy != true else { throw NativeFailure("conflict", "This split cannot be changed safely") }
+        guard browser.partner(of: tab).map({ $0.shy || hidden($0, browser) }) != true else { throw NativeFailure("conflict", "This split cannot be changed safely") }
         let order = NativeValue.array(browser.tabs.map { .string($0.id.uuidString) }).fingerprint
         let pairs = NativeValue.array(browser.pairs.map { .object(["first": .string($0.first.uuidString), "second": .string($0.second.uuidString), "share": .number(Double($0.share))]) }).fingerprint
         let row = NativeValue.array(browser.tabs.filter { !$0.shy && !$0.bench }.map(versionedTabState)).fingerprint
@@ -769,7 +780,7 @@ final class NativeControl {
                     // the tabs back, once.
                     let step = browser.did { [weak self, weak browser] in
                         guard let self, let browser else { return }
-                        do { _ = try self.undo(receipt.id, session: session.id, browser: browser) }
+                        do { _ = try self.undo(receipt.id, session: session.id, browser: browser, byPerson: true) }
                         catch let error as NativeFailure { browser.announce(error.message) }
                         catch { browser.announce("Could not bring the tabs back") }
                     }
@@ -778,7 +789,7 @@ final class NativeControl {
                 } else if before != after {
                     browser.toaster.pop("\(descriptor["title"] as? String ?? "Yab updated")", mark: "checkmark", undo: undoable ? { [weak self, weak browser] in
                         guard let self, let browser else { return }
-                        do { _ = try self.undo(receipt.id, session: session.id, browser: browser) }
+                        do { _ = try self.undo(receipt.id, session: session.id, browser: browser, byPerson: true) }
                         catch let error as NativeFailure { browser.announce(error.message) }
                         catch { browser.announce("Could not undo this change") }
                     } : nil, feedback: .success)
@@ -849,7 +860,7 @@ final class NativeControl {
         } else if ["tabs.group", "tabs.reorder", "tabs.move_to_folder", "tabs.move_out_of_folder", "tabs.close"].contains(action) {
             tabs = try strings(arguments["tabs"]).map { try tab($0, browser: browser) }
         } else if action == "folder.ungroup" {
-            tabs = try browser.tabs(in: folder(target, browser: browser))
+            tabs = try whole(target, "take it away", browser: browser)
         } else if ["tabs.pin", "tabs.rename", "site.set_zoom"].contains(action) {
             tabs = [try tab(target, browser: browser)]
         } else if action == "space.delete" {
@@ -1117,9 +1128,10 @@ final class NativeControl {
                     && (browser.partner(of: chosen).map { ids.contains($0.id) } ?? true)
             }) else { throw NativeFailure("invalid_arguments", "Choose ordinary website tabs in the current space, including both sides of each split") }
             guard tabs.contains(where: { $0.nest !== nest }) else { return }
-            remember(operation, tabs: tabs, folders: [])
+            let going = tabs.filter { $0.nest !== nest }
+            remember(operation, tabs: going, folders: [])
             // Move to Folder, as the column's tab menu does.
-            browser.file(tabs.filter { $0.nest !== nest }, in: nest)
+            browser.file(going, in: nest)
             guard tabs.allSatisfy({ $0.nest === nest }) else { throw NativeFailure("verification_failed", "The tabs could not all be moved into the folder") }
         case "tabs.move_out_of_folder":
             let tabs = try strings(arguments["tabs"]).map { try tab($0, browser: browser) }
@@ -1345,6 +1357,21 @@ final class NativeControl {
         guard browser.ghosts.contains(where: { $0.batch == closing.batch }) else {
             throw NativeFailure("conflict", "These tabs were already brought back (⇧⌘T or Recently Closed)")
         }
+        // The row as it stood, tabs opened since after the rest of their block.
+        func laid(_ tabs: [Tab], _ back: [UUID: Tab] = [:]) -> [Tab] {
+            let here = Dictionary(tabs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            var row = closing.order.compactMap { back[$0] ?? here[$0] }
+            let placed = Set(row.map(\.id))
+            row += tabs.filter { !placed.contains($0.id) }
+            return row.filter { $0.pin != nil } + row.filter { $0.pin == nil && $0.kept } + row.filter { $0.pin == nil && !$0.kept }
+        }
+        if !byPerson {
+            if browser.ghosts.contains(where: { $0.batch == closing.batch && AIUse.hidesSite(of: $0.url) }) { throw NativeFailure("hidden_from_ai", HiddenFromAI.siteRefusal) }
+            let row = browser.spaceID == closing.space ? browser.tabs : browser.parked[closing.space]?.tabs ?? []
+            // One opened since isn't in the way of those that stood there.
+            let since = Set(row.map(\.id)).subtracting(closing.order)
+            try refuseMoving(row, to: laid(row).map(\.id), besides: since.subtracting(row.filter { hidden($0, browser) }.map(\.id)), browser: browser)
+        }
         if browser.spaceID != closing.space { try switchSpace(closing.space.uuidString, browser: browser) }
         let undoing = browser.undoing
         browser.undoing = true
@@ -1356,12 +1383,7 @@ final class NativeControl {
             tab.name = name
             now[id] = tab
         }
-        // The row as it stood, tabs opened since after the rest of their block.
-        let here = Dictionary(browser.tabs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var row = closing.order.compactMap { now[$0] ?? here[$0] }
-        let placed = Set(row.map(\.id))
-        row += browser.tabs.filter { !placed.contains($0.id) }
-        browser.lay(row.filter { $0.pin != nil } + row.filter { $0.pin == nil && $0.kept } + row.filter { $0.pin == nil && !$0.kept })
+        browser.lay(laid(browser.tabs, now))
         browser.folderBook.refresh()
         browser.writeSession(now: true)
         observe(browser)
@@ -1409,9 +1431,86 @@ final class NativeControl {
         guard browser.tabs.filter({ !$0.shy && !$0.bench }).map(\.id) == laid.map(\.id) else { throw NativeFailure("verification_failed", "The tab order did not keep the requested order") }
     }
 
-    private func undo(_ id: String, session: String, browser: Browser) throws -> [String: Any] {
+    /// What an agent changed may be hidden from AI since: undoing it is then
+    /// as little its to do as the change would be now (refuseHidden).
+    private func refuseHiddenUndo(_ receipt: NativeChanges.Receipt, browser: Browser) throws {
+        let kind = NativeActions.descriptors.first { $0["id"] as? String == receipt.action }?["targetKind"] as? String ?? ""
+        // An undone switch goes to the space before it.
+        if receipt.action == "space.switch" { return try refuseHidden(kind, string(receipt.before) ?? "", browser: browser) }
+        try refuseHidden(kind, receipt.target, action: receipt.action, browser: browser)
+        switch receipt.action {
+        case "tabs.move" where browser.hidesFromAI(space: browser.spaceID):
+            throw NativeFailure("hidden_from_ai", HiddenFromAI.spaceRefusal)
+        case "space.create":
+            guard case .object(let before) = receipt.before, case .object(let after) = receipt.after else { return }
+            let had = objects(before["spaces"]).map { string($0["id"]) }
+            for space in objects(after["spaces"]).map({ string($0["id"]) }) where !had.contains(space) {
+                try refuseHidden("space", space ?? "", browser: browser)
+                // On screen, it leaves another there in its place.
+                guard browser.spaceID.uuidString == space, let next = browser.spaceInPlace(of: browser.spaceID) else { continue }
+                try refuseHidden("space", next.uuidString, browser: browser)
+            }
+        case "site.set_engine", "site.set_dark":
+            if HiddenSites.names(String(receipt.resource.drop { $0 != ":" }.dropFirst())) { throw NativeFailure("hidden_from_ai", HiddenFromAI.siteRefusal) }
+        case "site.keep_awake":
+            if Set(strings(receipt.before)).symmetricDifference(strings(receipt.after)).contains(where: HiddenSites.names) { throw NativeFailure("hidden_from_ai", HiddenFromAI.siteRefusal) }
+        case "links.set_route", "links.remove_route", "links.set_default_space":
+            guard case .object(let before) = receipt.before, case .object(let after) = receipt.after else { return }
+            let had = objects(before["rules"]), has = objects(after["rules"])
+            for rule in had.filter({ !has.contains($0) }) + has.filter({ !had.contains($0) }) {
+                if string(rule["site"]).map(HiddenSites.names) == true { throw NativeFailure("hidden_from_ai", HiddenFromAI.siteRefusal) }
+                try refuseRoute(from: string(rule["space"]).flatMap(Self.routeID), browser: browser)
+            }
+            if before["defaultSpace"] != after["defaultSpace"] {
+                for side in [before, after] { try refuseRoute(from: string(side["defaultSpace"]).flatMap(Self.routeID), browser: browser) }
+            }
+        default: break
+        }
+    }
+
+    /// The same for the tabs an undo puts back in their folders, their split
+    /// and their places: one hidden since stays as it is.
+    private func refuseMovingHidden(_ receipt: NativeChanges.Receipt, browser: Browser) throws {
+        let row = browser.tabs
+        switch receipt.action {
+        case "tabs.pin":
+            guard let previous = pins[receipt.id] else { return }
+            let changed = previous.pairs.filter { !browser.pairs.contains($0) } + browser.pairs.filter { !previous.pairs.contains($0) }
+            let moving = row.filter { tab in
+                tab.id.uuidString == receipt.target || Bench.short(tab) == receipt.target || changed.contains { $0.contains(tab.id) }
+            }
+            try refuseMoving(row, to: previous.order, besides: Set(moving.map(\.id)), browser: browser)
+        case "tabs.reorder", "tabs.group", "tabs.move_to_folder", "tabs.move_out_of_folder", "folder.ungroup":
+            guard case .object(let before) = receipt.before else { return }
+            let order = objects(before["tabs"]).compactMap { row -> UUID? in if case .object(let state) = row["state"] { return string(state["id"]).flatMap(UUID.init(uuidString:)) }; return nil }
+            // A folder change's own tabs, and those in a folder that goes
+            // back into another.
+            let inside = (folderParents[receipt.id] ?? []).flatMap { browser.tabs(in: $0.0) }
+            let moving = Set((groups[receipt.id] ?? [:]).keys).union(inside.map(\.id))
+            try refuseMoving(row, to: order, besides: moving, browser: browser)
+        default: break
+        }
+    }
+
+    /// `row` put in `order`: refused when that takes a tab hidden from AI to
+    /// another place among those that stay, or when one is itself among those
+    /// that go (`besides`).
+    private func refuseMoving(_ row: [Tab], to order: [UUID], besides moving: Set<UUID>, browser: Browser) throws {
+        let held = Set(row.filter { !$0.bench && hidden($0, browser) }.map(\.id))
+        let stay = row.filter { !$0.shy && !$0.bench && !moving.contains($0.id) }.map(\.id)
+        let there = Set(stay), then = order.filter(there.contains)
+        guard held.isDisjoint(with: moving), held.allSatisfy({ stay.firstIndex(of: $0) == then.firstIndex(of: $0) }) else {
+            throw NativeFailure("hidden_from_ai", "This would move a tab the person has hidden from AI since, so an agent can't undo it: leave it as it is, and say so in your answer")
+        }
+    }
+
+    /// `byPerson`: the corner's Undo or ⌘Z, not an agent's call.
+    private func undo(_ id: String, session: String, browser: Browser, byPerson: Bool = false) throws -> [String: Any] {
+        self.byPerson = byPerson
+        defer { self.byPerson = false }
         guard let receipt = changes.receipt(id, session: session), let after = receipt.after else { throw NativeFailure("not_found", "No such change for this task") }
         guard receipt.window == windowID(browser) else { throw NativeFailure("conflict", "Undo this change in its original browser window") }
+        if !byPerson { try refuseHiddenUndo(receipt, browser: browser) }
         // Tabs opened or moved since don't stand in the way: the closed
         // come back among them, as long as Recently Closed still has them.
         if receipt.action == "tabs.close" { return try reopen(receipt, browser: browser) }
@@ -1423,6 +1522,7 @@ final class NativeControl {
         } else { arguments = [:] }
         let current = try snapshot(action: receipt.action, target: receipt.target, arguments: arguments, browser: browser).1
         guard changes.canUndo(receipt, current: current), current == after else { throw NativeFailure("conflict", "This object changed after the task, or Yab restarted. Your later changes are preserved") }
+        if !byPerson { try refuseMovingHidden(receipt, browser: browser) }
         if let setting = NativeSetting.all.first(where: { "settings.set." + $0.id == receipt.action && $0.scope == "application" }) { try setting.write(browser.prefs, receipt.before) }
         else {
             switch receipt.action {

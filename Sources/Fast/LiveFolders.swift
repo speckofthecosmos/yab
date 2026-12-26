@@ -29,7 +29,13 @@ final class LiveFolders: ObservableObject {
     @Published private(set) var checking: Set<String> = []
     /// What a routine's run handed its folder while the folder's space was
     /// out of sight, by routine: put in when that space is back.
-    private var pending: [String: [LiveItem]] = [:]
+    private var pending: [String: Handed] = [:]
+    /// `hiddenSites`: from a run, the sites hidden from AI as it was handed
+    /// over, whose tabs it wasn't told of. Nil from anything else.
+    private struct Handed {
+        var items: [LiveItem]
+        var hiddenSites: [String]?
+    }
     /// What each routine's folder held when last seen, for a run told what
     /// it holds while its space is out of sight.
     private var lastHeld: [String: [(url: String, title: String, said: String)]] = [:]
@@ -501,23 +507,29 @@ final class LiveFolders: ObservableObject {
     /// at its top, asleep, words changed, what it no longer lists gone. Its
     /// space out of sight: kept until that space is back (settleRoutines),
     /// and what would change said from what it held when last seen.
+    /// `byRun`: the tabs hidden from AI stay as they are, whatever it lists.
     @discardableResult
-    func keep(_ routine: Routine, _ items: [LiveItem], adoptingTaskTabs: Set<UUID> = [], in browser: Browser) -> LiveDiff? {
+    func keep(_ routine: Routine, _ items: [LiveItem], adoptingTaskTabs: Set<UUID> = [], byRun: Bool = false, in browser: Browser) -> LiveDiff? {
+        let handed = Handed(items: items, hiddenSites: byRun ? AIUse.hiddenSites : nil)
         guard browser.prefs.usesLiveFolders else {
-            pending[routine.id] = items
+            pending[routine.id] = handed
             return nil
         }
         guard let nest = folder(of: routine, in: browser, make: true) else {
             guard routine.space != nil else { return nil }
-            pending[routine.id] = items
-            let before = Set((lastHeld[routine.id] ?? []).compactMap { LiveFolder.page(URL(string: $0.url)) })
-            lastHeld[routine.id] = items.map { ($0.url.absoluteString, $0.title, $0.said.map { $0.gone ? "gone: " + $0.text : $0.text } ?? "") }
+            pending[routine.id] = handed
+            let last = lastHeld[routine.id] ?? []
+            let before = Set(last.compactMap { LiveFolder.page(URL(string: $0.url)) })
+            let untold = byRun ? last.filter { AIUse.hidesSite(of: URL(string: $0.url)) } : []
+            let keys = Set(untold.compactMap { LiveFolder.page(URL(string: $0.url)) })
+            lastHeld[routine.id] = untold + items.filter { !keys.contains($0.key) }
+                .map { ($0.url.absoluteString, $0.title, $0.said.map { $0.gone ? "gone: " + $0.text : $0.text } ?? "") }
             return LiveDiff(add: items.filter { !before.contains($0.key) && $0.said?.gone != true })
         }
         pending[routine.id] = nil
         if nest.name != routine.name, nest.name == Routine.name(from: routine.prompt) { nest.name = routine.name }
         states[nest.id] = State(read: Date())
-        let diff = apply(items, to: nest, adoptingTaskTabs: adoptingTaskTabs, in: browser)
+        let diff = apply(whole(handed, in: nest, browser), to: nest, adoptingTaskTabs: adoptingTaskTabs, in: browser)
         _ = held(by: routine, in: browser)
         return diff
     }
@@ -530,7 +542,7 @@ final class LiveFolders: ObservableObject {
         LiveSeen.prune()
     }
 
-    private func settleRoutines(in browser: Browser) {
+    func settleRoutines(in browser: Browser) {
         guard browser.prefs.usesLiveFolders else { return }
         for nest in Self.nests(in: browser) where nest.live?.source == "routine" {
             guard let id = nest.live?.host else { continue }
@@ -538,21 +550,43 @@ final class LiveFolders: ObservableObject {
                 stop(nest, in: browser)
                 continue
             }
-            if let items = pending.removeValue(forKey: id) { apply(items, to: nest, in: browser) }
+            if let handed = pending.removeValue(forKey: id) { apply(whole(handed, in: nest, browser), to: nest, in: browser) }
             _ = held(by: routine, in: browser)
         }
     }
 
     /// What a routine's folder holds, for its next run: each tab's address,
     /// title and words; as last seen when its space is out of sight.
-    func held(by routine: Routine, in browser: Browser) -> [(url: String, title: String, said: String)] {
-        guard let nest = folder(of: routine, in: browser) else { return lastHeld[routine.id] ?? [] }
-        let now: [(url: String, title: String, said: String)] = browser.tabs.filter { $0.nest === nest }.compactMap { tab in
-            guard let url = tab.address?.absoluteString else { return nil }
-            return (url, tab.label, tab.live?.said.map { $0.gone ? "gone: " + $0.text : $0.text } ?? "")
+    /// `forAI`: without the tabs hidden from AI, as its run is told it.
+    func held(by routine: Routine, in browser: Browser, forAI: Bool = false) -> [(url: String, title: String, said: String)] {
+        if forAI, hidesFromAI(folderOf: routine, in: browser) { return [] }
+        guard let nest = folder(of: routine, in: browser) else {
+            return (lastHeld[routine.id] ?? []).filter { !forAI || !AIUse.hidesSite(of: URL(string: $0.url)) }
         }
-        lastHeld[routine.id] = now
-        return now
+        let now: [(tab: Tab, held: (url: String, title: String, said: String))] = browser.tabs.filter { $0.nest === nest }.compactMap { tab in
+            guard let url = tab.address?.absoluteString else { return nil }
+            return (tab, (url, tab.label, tab.live?.said.map { $0.gone ? "gone: " + $0.text : $0.text } ?? ""))
+        }
+        lastHeld[routine.id] = now.map(\.held)
+        return now.filter { !forAI || !browser.hiddenFromAI($0.tab) }.map(\.held)
+    }
+
+    /// Its folder is in a space hidden from AI, on screen or not.
+    func hidesFromAI(folderOf routine: Routine, in browser: Browser) -> Bool {
+        if let nest = folder(of: routine, in: browser) { return browser.hidesFromAI(nest, space: browser.spaceID) }
+        return routine.space.map(browser.hidesFromAI(space:)) == true
+    }
+
+    /// What was handed over with the tabs its run wasn't told of, each as it
+    /// is: one left out of the list would be taken away.
+    private func whole(_ handed: Handed, in nest: Nest, _ browser: Browser) -> [LiveItem] {
+        guard let sites = handed.hiddenSites else { return handed.items }
+        let untold = browser.tabs.compactMap { tab -> LiveItem? in
+            guard tab.nest === nest, browser.whyHiddenFromAI(tab)?.chosen == true || AIUse.hidesSite(of: tab.address, sites: sites),
+                  let url = tab.address, let key = tab.live?.key ?? LiveFolder.page(url) else { return nil }
+            return LiveItem(key: key, url: url, title: tab.label, group: "", words: nil, updated: nil, said: tab.live?.said)
+        }
+        return untold + handed.items.filter { item in !untold.contains { $0.key == item.key } }
     }
 
     /// A routine's run began or ended: its folder says "Checking" meanwhile.

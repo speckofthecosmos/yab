@@ -985,7 +985,7 @@ final class Routines: ObservableObject {
     /// folder holds now, and to hand back all that belongs with
     /// `folder_update`.
     func folderWords(for routine: Routine) -> String {
-        let held = Agents.shared.browser.map { LiveFolders.shared.held(by: routine, in: $0) } ?? []
+        let held = Agents.shared.browser.map { LiveFolders.shared.held(by: routine, in: $0, forAI: true) } ?? []
         let now = held.isEmpty ? "It is empty so far." : "It holds now, one a line (address · title · its words):\n"
             + held.map { [$0.url, $0.title, $0.said].filter { !$0.isEmpty }.joined(separator: " · ") }.joined(separator: "\n")
         return """

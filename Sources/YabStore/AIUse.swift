@@ -140,18 +140,18 @@ public enum AIUse {
     }
 
     /// Whether a host is on one of them: the site itself or any name under
-    /// it, never one that only ends in the same letters.
-    public static func hidesSite(host: String?) -> Bool {
-        let sites = hiddenSites
+    /// it, never one that only ends in the same letters. `sites`: those
+    /// hidden at another time.
+    public static func hidesSite(host: String?, sites: [String] = hiddenSites) -> Bool {
         guard !sites.isEmpty, let host = host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else { return false }
         return sites.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
     /// Whether a page is on one of them. A blob: page is its maker's.
-    public static func hidesSite(of page: URL?) -> Bool {
-        guard let page, !hiddenSites.isEmpty else { return false }
-        if page.scheme?.lowercased() == "blob" { return hidesSite(of: URL(string: String(page.absoluteString.dropFirst(5)))) }
-        return hidesSite(host: page.host(percentEncoded: false))
+    public static func hidesSite(of page: URL?, sites: [String] = hiddenSites) -> Bool {
+        guard let page, !sites.isEmpty else { return false }
+        if page.scheme?.lowercased() == "blob" { return hidesSite(of: URL(string: String(page.absoluteString.dropFirst(5))), sites: sites) }
+        return hidesSite(host: page.host(percentEncoded: false), sites: sites)
     }
 
     public static func level(in defaults: UserDefaults = Store.settings) -> Level {

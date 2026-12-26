@@ -648,6 +648,13 @@ extension Browser {
         spaces.count > 1 && spaces.contains { $0.id == id }
     }
 
+    /// The one on screen after `id` is deleted from there: the one above
+    /// it, or below, for the top one.
+    func spaceInPlace(of id: UUID) -> UUID? {
+        guard canDeleteSpace(id), let at = spaces.firstIndex(where: { $0.id == id }) else { return nil }
+        return spaces[at > 0 ? at - 1 : 1].id
+    }
+
     /// The spaces in the order the foot, two fingers, ⌃1 to ⌃9 and a
     /// switch's direction go through them: yours, with Mail among them in
     /// its place once an account is in (MailSpaceLook.place, first until
@@ -1303,12 +1310,11 @@ extension Browser {
             announce("Switch the other window away from this Space first", mark: "macwindow.on.rectangle", on: corner)
             return
         }
-        // The one above on screen in its place (below, for the top one), in
-        // the same beat.
+        // Another on screen in its place, in the same beat.
         if spaceID == id {
             let enabled = prefs.usesSpaces
             prefs.usesSpaces = true
-            switchSpace(to: spaces[at > 0 ? at - 1 : 1].id)
+            if let next = spaceInPlace(of: id) { switchSpace(to: next) }
             prefs.usesSpaces = enabled
         }
         // Its pages kept for ⌘⇧T, whether or not its row was ever opened.

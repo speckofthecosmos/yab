@@ -694,6 +694,412 @@ struct HiddenSitesReachTests {
         }
     }
 
+    // MARK: - undoing what was done before
+
+    /// native_apply and native_undo of one journal: World.native makes a new
+    /// one each time.
+    @MainActor private final class Changes {
+        let w: World
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let control: NativeControl
+        let app = ["kind": "application", "id": "app"]
+        var row: [String: String] { ["kind": "space", "id": w.browser.spaceID.uuidString] }
+        var order: [UUID] { w.browser.tabs.map(\.id) }
+
+        init(_ w: World) {
+            self.w = w
+            control = NativeControl(file: folder.appendingPathComponent("operations.json"))
+        }
+
+        func call(_ verb: String, _ values: [String: Any]) -> [String: Any] {
+            var got: [String: Any] = [:]
+            control.handle("agent-native-" + verb, request: values.merging(["session": w.session.id, "requestId": UUID().uuidString]) { a, _ in a }, browser: w.browser) { got = $0 }
+            return got
+        }
+
+        /// Done while nothing is hidden: what it is undone by.
+        func did(_ action: String, _ target: [String: String], _ arguments: [String: Any]) throws -> String {
+            let got = call("apply", ["action": action, "target": target, "arguments": arguments])
+            try #require(got["status"] as? String == "verified", "\(action): \(got)")
+            return try #require(got["operationId"] as? String)
+        }
+
+        func undo(_ id: String) -> [String: Any] { call("undo", ["changeId": id]) }
+
+        /// Refused as hidden, and nothing said of which tab or site.
+        func refuses(_ id: String, _ what: String, code: String = "hidden_from_ai") {
+            let got = undo(id)
+            #expect(got["code"] as? String == code, "\(what): \(got)")
+            #expect(!HiddenSitesReachTests.text(got).contains(w.user.id.uuidString) && !HiddenSitesReachTests.leaks(got), "\(what): \(got)")
+        }
+
+        func undoes(_ id: String, _ what: String) {
+            let got = undo(id)
+            #expect(got["undone"] as? Bool == true, "\(what): \(got)")
+        }
+
+        func tab(_ title: String = "Open") -> Fast.Tab {
+            let tab = Tab(); tab.restore(url: HiddenSitesReachTests.open, title: title)
+            return tab
+        }
+
+        func dispose() { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    /// A tab an undo would move, hidden since the change: refused. One that
+    /// only stands in the row keeps its place, and the undo goes ahead.
+    @Test func anUndoLeavesATabHiddenSinceWhereItIs() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let first = c.tab(), second = c.tab()
+        func reordered(_ from: [Fast.Tab], _ to: [Fast.Tab]) throws -> String {
+            w.browser.lay(from)
+            return try c.did("tabs.reorder", c.row, ["tabs": to.map(\.id.uuidString)])
+        }
+        let moved = try reordered([w.user, first, second], [first, w.user, second])
+        await HiddenSitesTests.hiding {
+            c.refuses(moved, "reorder")
+            #expect(c.order == [first, w.user, second].map(\.id))
+        }
+        await Self.hidingSpace(w.browser.spaceID) { c.refuses(moved, "reorder in a hidden space") }
+        // Shown again, it is an agent's to undo as before.
+        c.undoes(moved, "reorder, shown")
+        #expect(c.order == [w.user, first, second].map(\.id))
+        let around = try reordered([first, w.user, second], [second, w.user, first])
+        await HiddenSitesTests.hiding {
+            c.undoes(around, "reorder round it")
+            #expect(c.order == [first, w.user, second].map(\.id))
+        }
+    }
+
+    /// Nor a folder it is in, or one round that, put back round it.
+    @Test func anUndoLeavesATabHiddenSinceInItsFolder() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let first = c.tab(), second = c.tab()
+        w.browser.lay([first, w.user, second])
+        let grouped = try c.did("tabs.group", c.row, ["tabs": [w.user.id.uuidString, first.id.uuidString], "name": "Group"])
+        let nest = try #require(w.user.nest)
+        await HiddenSitesTests.hiding {
+            c.refuses(grouped, "group")
+            #expect(w.user.nest === nest && first.nest === nest)
+        }
+        // The folder inside goes with the one taken away.
+        let outer = Nest(name: "Outer"), inner = Nest(name: "Inner")
+        inner.parent = outer
+        for tab in [first, w.user, second] { tab.kept = true }
+        first.nest = outer; w.user.nest = inner; second.nest = nil
+        w.browser.lay([first, w.user, second])
+        let ungrouped = try c.did("folder.ungroup", ["kind": "folder", "id": outer.id.uuidString], [:])
+        #expect(inner.parent == nil && w.user.nest === inner)
+        await HiddenSitesTests.hiding {
+            c.refuses(ungrouped, "ungroup")
+            #expect(inner.parent == nil && first.nest == nil)
+        }
+        c.undoes(ungrouped, "ungroup, shown")
+        #expect(inner.parent === outer && first.nest === outer)
+    }
+
+    /// One named that was in the folder already is no part of the change.
+    @Test func anUndoGoesRoundATabThatWasInTheFolderAlready() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let first = c.tab(), second = c.tab(), nest = Nest(name: "Folder")
+        for tab in [first, w.user, second] { tab.kept = true }
+        w.user.nest = nest
+        w.browser.lay([w.user, second, first])
+        let filed = try c.did("tabs.move_to_folder", ["kind": "folder", "id": nest.id.uuidString], ["tabs": [w.user.id.uuidString, first.id.uuidString]])
+        await HiddenSitesTests.hiding {
+            c.undoes(filed, "move to its folder")
+            #expect(w.user.nest === nest && first.nest == nil && c.order == [w.user, second, first].map(\.id))
+        }
+    }
+
+    /// Undo in the corner is the person's, whatever is hidden from AI.
+    @Test func thePersonsUndoTakesATabHiddenSinceToo() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let first = c.tab()
+        w.browser.lay([first, w.user])
+        _ = try c.did("tabs.group", c.row, ["tabs": [w.user.id.uuidString, first.id.uuidString], "name": "Group"])
+        let grouped = try #require(w.browser.toaster.undo)
+        await HiddenSitesTests.hiding {
+            grouped()
+            #expect(w.user.nest == nil && !w.user.kept)
+        }
+        _ = try c.did("tabs.reorder", c.row, ["tabs": [w.user.id.uuidString, first.id.uuidString]])
+        let moved = try #require(w.browser.toaster.undo)
+        await HiddenSitesTests.hiding {
+            moved()
+            #expect(c.order == [first, w.user].map(\.id))
+        }
+        _ = try c.did("tabs.close", c.row, ["tabs": [w.user.id.uuidString]])
+        let closed = try #require(w.browser.toaster.undo)
+        await HiddenSitesTests.hiding {
+            closed()
+            #expect(w.browser.tabs.map(\.address) == [Self.open, Self.page])
+        }
+    }
+
+    /// A pin made of half a split: the undo would split the other half again.
+    @Test func anUndoLeavesATabHiddenSinceOutOfASplit() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let first = c.tab(), target = ["kind": "tab", "id": first.id.uuidString]
+        w.browser.lay([first, w.user])
+        w.browser.pairs = [Pair(first: first.id, second: w.user.id, share: 0.5)]
+        let pinned = try c.did("tabs.pin", target, ["value": true])
+        #expect(w.browser.pairs.isEmpty)
+        await HiddenSitesTests.hiding {
+            c.refuses(pinned, "pin")
+            #expect(w.browser.pairs.isEmpty && first.pin != nil)
+        }
+        c.undoes(pinned, "pin, shown")
+        #expect(w.browser.pairs.count == 1 && first.pin == nil)
+        // Nor is the split an agent's to end once half of it is hidden.
+        await HiddenSitesTests.hiding {
+            let got = c.call("apply", ["action": "tabs.pin", "target": target, "arguments": ["value": true]])
+            #expect(got["status"] as? String == "conflict" && w.browser.pairs.count == 1, "\(got)")
+        }
+    }
+
+    /// A closed page of the site isn't opened again, nor a tab opened since
+    /// moved to make the row what it was.
+    @Test func anUndoOpensNoPageOfASiteHiddenSince() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let first = c.tab(), second = c.tab(), third = c.tab()
+        w.browser.lay([first, w.user])
+        let closed = try c.did("tabs.close", c.row, ["tabs": [w.user.id.uuidString]])
+        await HiddenSitesTests.hiding {
+            c.refuses(closed, "close")
+            #expect(c.order == [first.id])
+        }
+        c.undoes(closed, "close, shown")
+        #expect(w.browser.tabs.map(\.address) == [Self.open, Self.page])
+        let user = try #require(w.browser.tabs.last)
+        w.browser.lay([first, second, third])
+        let gone = try c.did("tabs.close", c.row, ["tabs": [second.id.uuidString]])
+        w.browser.lay([user, first, third])
+        await HiddenSitesTests.hiding {
+            c.refuses(gone, "close, with one opened since")
+            #expect(c.order == [user, first, third].map(\.id))
+            // Where it would stand anyway, it is in nobody's way.
+            w.browser.lay([first, third, user])
+            c.undoes(gone, "close, with one opened since at the end")
+            #expect(w.browser.tabs.count == 4 && c.order.first == first.id && c.order[2] == third.id && c.order.last == user.id)
+        }
+    }
+
+    /// Nor what an agent set for the site, for a space or into one before
+    /// either was hidden.
+    @Test func anUndoChangesNothingOfASiteOrSpaceHiddenSince() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let away = UUID(), host = "mail." + Self.site, there = ["kind": "space", "id": away.uuidString]
+        w.browser.prefs.usesSpaces = true
+        w.browser.spaces.append(Space(id: away, name: "Away", icon: "🔒", ownSignIns: false))
+        let routes = LinkRoutes.shared, before = (routes.routes, routes.defaultSpace), awake = AwakeSites.shared.sites
+        routes.restore([], defaultSpace: nil)
+        AwakeSites.shared.restore([])
+        defer {
+            routes.restore(before.0, defaultSpace: before.1)
+            AwakeSites.shared.restore(awake)
+            DarkPages.keepLight(host, false)
+        }
+        let rule = try c.did("links.set_route", c.app, ["site": "open-fixture.example", "space": away.uuidString])
+        await Self.hidingSpace(away) {
+            c.refuses(rule, "a rule into the space", code: "read_only")
+            #expect(routes.routes.map(\.space) == [away])
+        }
+        let removed = try c.did("links.remove_route", c.app, ["site": "open-fixture.example"])
+        await Self.hidingSpace(away) {
+            c.refuses(removed, "a rule into the space, removed", code: "read_only")
+            #expect(routes.routes.isEmpty)
+        }
+        let fallback = try c.did("links.set_default_space", c.app, ["space": away.uuidString])
+        await Self.hidingSpace(away) {
+            c.refuses(fallback, "the default space", code: "read_only")
+            #expect(routes.defaultSpace == away)
+        }
+        // Another rule's undo is no matter of the hidden one beside it.
+        routes.restore([LinkRoute(site: "kept-fixture.example", space: away)], defaultSpace: nil)
+        let beside = try c.did("links.set_route", c.app, ["site": "open-fixture.example", "space": "recent"])
+        await Self.hidingSpace(away) {
+            c.undoes(beside, "a rule beside it")
+            #expect(routes.routes.map(\.site) == ["kept-fixture.example"])
+        }
+        let ofSite = try c.did("links.set_route", c.app, ["site": host, "space": "recent"])
+        await HiddenSitesTests.hiding { c.refuses(ofSite, "a rule of the site") }
+        let kept = try c.did("site.keep_awake", c.app, ["site": host, "value": true])
+        let light = try c.did("site.set_dark", c.app, ["site": host, "value": "light"])
+        await HiddenSitesTests.hiding {
+            c.refuses(kept, "keep awake")
+            c.refuses(light, "dark pages")
+            #expect(!AwakeSites.shared.sites.isEmpty && DarkPages.keptLight().contains(host))
+        }
+        let named = try c.did("space.rename", there, ["name": "Renamed"])
+        await Self.hidingSpace(away) {
+            c.refuses(named, "rename")
+            #expect(w.browser.spaces.last?.name == "Renamed")
+        }
+        let title = try c.did("tabs.rename", ["kind": "tab", "id": w.user.id.uuidString], ["name": "Named"])
+        await HiddenSitesTests.hiding {
+            c.refuses(title, "a tab's name")
+            #expect(w.user.name == "Named")
+        }
+        // Nor is a space shown, made or left by one.
+        let here = w.browser.spaceID
+        let shown = try c.did("space.switch", there, [:])
+        await Self.hidingSpace(here) {
+            c.refuses(shown, "switch back")
+            #expect(w.browser.spaceID == away)
+        }
+        c.undoes(shown, "switch back, shown")
+        // With no tabs and each with its look, a switch changes nothing an
+        // undo would stop at.
+        w.browser.lay([])
+        for at in w.browser.spaces.indices { w.browser.spaces[at].paint = SpacePaint(w.browser.prefs) }
+        let made = try c.did("space.create", c.app, ["name": "Made"])
+        let new = try #require(w.browser.spaces.last?.id)
+        await Self.hidingSpace(new) {
+            c.refuses(made, "create")
+            #expect(w.browser.spaces.contains { $0.id == new })
+        }
+        // On screen, the space above it would come up in its place.
+        w.browser.switchSpace(to: new)
+        await Self.hidingSpace(away) {
+            c.refuses(made, "create, beside a hidden one")
+            #expect(w.browser.spaceID == new && w.browser.spaces.contains { $0.id == new })
+        }
+        c.undoes(made, "create, shown")
+        #expect(w.browser.spaceID == away && !w.browser.spaces.contains { $0.id == new })
+    }
+
+    /// Tabs moved to a space hidden since stay in it, and none goes back to one.
+    @Test func anUndoTakesNoTabFromOrToASpaceHiddenSince() async throws {
+        let w = World(); defer { w.dispose() }
+        let c = Changes(w); defer { c.dispose() }
+        let away = UUID(), first = c.tab()
+        w.browser.prefs.usesSpaces = true
+        w.browser.spaces.append(Space(id: away, name: "Away", icon: "🏠", ownSignIns: false))
+        Spaces.sharing.insert(away)
+        defer { Spaces.sharing.remove(away) }
+        w.browser.lay([first, w.user])
+        let moved = try c.did("tabs.move", ["kind": "space", "id": away.uuidString], ["tabs": [w.user.id.uuidString]])
+        await HiddenSitesTests.hiding { c.refuses(moved, "move of a tab hidden since") }
+        for space in [away, w.browser.spaceID] {
+            await Self.hidingSpace(space) {
+                c.refuses(moved, "move")
+                #expect(c.order == [first.id])
+            }
+        }
+        c.undoes(moved, "move, shown")
+        #expect(c.order == [first, w.user].map(\.id))
+    }
+
+    // MARK: - a routine's folder
+
+    /// The folder a routine fills, by the routine's id: its hidden tabs left
+    /// out, and no folder at all in a space hidden from AI. Nor is its run
+    /// told of them, or able to take them away by leaving them out.
+    @Test func aRoutinesFolderLeavesHiddenTabsOut() async throws {
+        let w = World(); defer { w.dispose() }
+        let agents = Agents.shared.browser, folders = Folders.shared.browser
+        Agents.shared.browser = w.browser; Folders.shared.browser = w.browser
+        defer { Agents.shared.browser = agents; Folders.shared.browser = folders }
+        w.browser.prefs.usesLiveFolders = true
+        let made = Routine(id: "hidden-fixture-routine", when: "daily 9:00", prompt: "Fixture", title: "Fixture folder", off: true, folder: true, space: w.browser.spaceID)
+        guard case .success(let routine) = Routines.shared.put(made) else { Issue.record("no routine"); return }
+        defer { Routines.shared.remove(routine.id) }
+        let nest = Nest(name: "Fixture folder"), beside = Tab()
+        nest.live = Live(source: "routine", host: routine.id)
+        beside.restore(url: Self.open, title: "Open page")
+        w.user.restore(url: Self.page, title: Self.secret)
+        for tab in [w.user, beside] {
+            tab.kept = true; tab.nest = nest
+            tab.live = LiveMark(key: LiveFolder.page(tab.address) ?? "", words: nil, seen: nil, folder: nest.id, said: LiveSaid(text: tab === w.user ? Self.secret : "$5"))
+        }
+        w.browser.lay([w.user, beside])
+        func asked(_ more: [String: Any] = [:]) async -> [String: Any] { await w.ask(more.merging(["do": "agent-routine-folder", "id": routine.id]) { a, _ in a }) }
+        func urls(_ got: [String: Any]) -> [String] { (got["tabs"] as? [[String: Any]] ?? []).compactMap { $0["url"] as? String } }
+        #expect(urls(await asked()).count == 2)
+        #expect(Routines.shared.folderWords(for: routine).contains(Self.secret))
+        await HiddenSitesTests.hiding {
+            let got = await asked(["look": Self.secret])
+            #expect(got["folder"] as? Bool == true && urls(got) == [Self.open.absoluteString], "\(got)")
+            #expect(!Self.text(got).contains(Self.secret) && !Self.text(got).contains(Self.site), "\(got)")
+            let words = Routines.shared.folderWords(for: routine)
+            #expect(words.contains(Self.open.absoluteString) && !words.contains(Self.secret) && !words.contains(Self.site), "\(words)")
+        }
+        await Self.hidingSpace(w.browser.spaceID) {
+            let open = nest.open
+            let got = await asked(["open": !open])
+            #expect(got["folder"] as? Bool == false && got["tabs"] == nil && got["name"] == nil && nest.open == open, "\(got)")
+            #expect(!Routines.shared.folderWords(for: routine).contains("Open page"))
+        }
+        // What its run hands back is only what it was told of.
+        w.session.routine = routine.id
+        let handed = ["do": "agent-folder-update", "items": [["url": Self.open.absoluteString, "title": "Open page", "words": "$4"]]] as [String: Any]
+        await HiddenSitesTests.hiding {
+            let got = await w.ask(handed)
+            #expect(got["error"] == nil && !Self.text(got).contains("1 gone"), "\(got)")
+            #expect(w.user.nest === nest && w.user.live?.said?.text == Self.secret && beside.live?.said?.text == "$4")
+        }
+        await Self.hidingSpace(w.browser.spaceID) {
+            let got = await w.ask(["do": "agent-folder-update", "items": []])
+            #expect(got["error"] as? String == HiddenFromAI.spaceRefusal && beside.nest === nest, "\(got)")
+        }
+    }
+
+    /// What a run hands over while its folder's space is away goes in when
+    /// that is back: the hidden tab stays as it is, words and mark, whether
+    /// the folder was seen since the launch or not, and when the site is
+    /// shown again before that.
+    @Test(arguments: [true, false], [true, false])
+    func aRunsListLeavesHiddenTabsAsTheyAreWhenItsSpaceIsBack(seen: Bool, stillHidden: Bool) async throws {
+        let w = World(); defer { w.dispose() }
+        let agents = Agents.shared.browser, folders = Folders.shared.browser
+        Agents.shared.browser = w.browser; Folders.shared.browser = w.browser
+        defer { Agents.shared.browser = agents; Folders.shared.browser = folders }
+        w.browser.prefs.usesLiveFolders = true
+        w.browser.prefs.usesSpaces = true
+        let home = w.browser.spaceID, away = UUID()
+        w.browser.spaces.append(Space(id: away, name: "Away", icon: "🏠", ownSignIns: false))
+        let made = Routine(id: "hidden-fixture-" + UUID().uuidString, when: "daily 9:00", prompt: "Fixture", title: "Fixture folder", off: true, folder: true, space: home)
+        guard case .success(let routine) = Routines.shared.put(made) else { Issue.record("no routine"); return }
+        defer { Routines.shared.remove(routine.id) }
+        let nest = Nest(name: "Fixture folder"), beside = Tab(), dropped = Tab()
+        nest.live = Live(source: "routine", host: routine.id)
+        beside.restore(url: Self.open, title: "Open page")
+        dropped.restore(url: try #require(URL(string: "https://dropped-fixture.example/")), title: "Dropped page")
+        let words = LiveSaid(text: "New", loud: true)
+        for tab in [w.user, beside, dropped] {
+            tab.kept = true; tab.nest = nest
+            tab.live = LiveMark(key: LiveFolder.page(tab.address) ?? "", words: nil, seen: nil, folder: nest.id, said: words)
+        }
+        w.browser.lay([w.user, beside, dropped])
+        // The one in front is never taken away.
+        w.browser.activeID = beside.id
+        if seen { _ = LiveFolders.shared.held(by: routine, in: w.browser) }
+        w.browser.switchSpace(to: away)
+        try #require(LiveFolders.shared.folder(of: routine, in: w.browser) == nil)
+        w.session.routine = routine.id
+        func back() {
+            w.browser.switchSpace(to: home)
+            LiveFolders.shared.settleRoutines(in: w.browser)
+            let inside = w.browser.tabs.filter { $0.nest?.live?.host == routine.id }
+            #expect(inside.map(\.address) == [Self.page, Self.open])
+            #expect(inside.first?.live?.said == words && inside.last?.live?.said == LiveSaid(text: "$4"))
+        }
+        await HiddenSitesTests.hiding {
+            let got = await w.ask(["do": "agent-folder-update", "items": [["url": Self.open.absoluteString, "title": "Open page", "words": "$4"]]])
+            #expect(got["error"] == nil && !Self.leaks(got), "\(got)")
+            if stillHidden { back() }
+        }
+        if !stillHidden { back() }
+    }
+
     /// Moved whole, a folder would take the site's tab with it.
     @Test func aFolderHoldingItsTabIsNotMovedWhole() async {
         let w = World(); defer { w.dispose() }
@@ -709,6 +1115,9 @@ struct HiddenSitesReachTests {
         await HiddenSitesTests.hiding {
             let got = w.native("tabs.move", target: target, ["folder": nest.id.uuidString])
             #expect(got["code"] as? String == "hidden_from_ai", "\(got)")
+            // Nor taken away from round it.
+            let undone = w.native("folder.ungroup", target: ["kind": "folder", "id": nest.id.uuidString], [:])
+            #expect(undone["code"] as? String == "hidden_from_ai" && w.user.nest === nest, "\(undone)")
             #expect(w.browser.tabs.map(\.id) == [w.user.id, beside.id])
             #expect(w.native("tabs.move", target: target, ["tabs": [beside.id.uuidString]])["status"] as? String == "verified")
             #expect(w.browser.tabs.map(\.id) == [w.user.id])

@@ -58,18 +58,20 @@ extension Bench {
         guard let routine = Routines.shared.all.first(where: { $0.id == (request["id"] as? String ?? "") }) else { answer(["error": "no routine"]); return }
         // As the clock would, now: what a run handed it while away.
         LiveFolders.shared.settle()
-        if let open = request["open"] as? Bool, let nest = LiveFolders.shared.folder(of: routine, in: browser) { nest.open = open }
-        if let look = request["look"] as? String, let tab = browser.tabs.first(where: { $0.label == look }) { browser.select(tab) }
-        guard let nest = LiveFolders.shared.folder(of: routine, in: browser) else { answer(["folder": false]); return }
-        let tabs = browser.tabs.filter { $0.nest === nest }
+        // One hidden from AI isn't there to an agent, nor is a hidden tab.
+        let folder = LiveFolders.shared.hidesFromAI(folderOf: routine, in: browser) ? nil : LiveFolders.shared.folder(of: routine, in: browser)
+        if let open = request["open"] as? Bool, let folder { folder.open = open }
+        if let look = request["look"] as? String, let tab = browser.tabs.first(where: { $0.label == look && !browser.hiddenFromAI($0) }) { browser.select(tab) }
+        guard let nest = folder else { answer(["folder": false]); return }
+        let tabs = browser.tabs.filter { $0.nest === nest && !browser.hiddenFromAI($0) }
         // Every folder of it anywhere, for a check that there is one.
         let all = BrowserWindows.shared.browsers.flatMap { other in
-            LiveFolders.nests(in: other).filter { $0.live?.source == "routine" && $0.live?.host == routine.id }.map { found -> String in
-                "\(found.id.uuidString.prefix(6))·\(ObjectIdentifier(found).hashValue % 10000)·\(other.tabs.filter { $0.nest === found }.count)·\(other === browser ? "here" : "other")"
+            LiveFolders.nests(in: other).filter { $0.live?.source == "routine" && $0.live?.host == routine.id && !other.hidesFromAI($0, space: other.spaceID) }.map { found -> String in
+                "\(found.id.uuidString.prefix(6))·\(ObjectIdentifier(found).hashValue % 10000)·\(other.tabs.filter { $0.nest === found && !other.hiddenFromAI($0) }.count)·\(other === browser ? "here" : "other")"
             }
         }
         answer(["folders": all, "folder": true, "name": nest.name, "open": nest.open, "checking": LiveFolders.shared.checking(nest),
-                "waiting": LiveFolders.waiting(nest, in: browser), "status": Routines.status(routine, live: agents.session(routine.session)?.state.live == true),
+                "waiting": tabs.filter { $0.live?.callsOut == true }.count, "status": Routines.status(routine, live: agents.session(routine.session)?.state.live == true),
                 "tabs": tabs.map { tab -> [String: Any] in
                     ["title": tab.label, "url": tab.address?.absoluteString ?? "", "words": tab.live?.said?.text ?? "",
                      "loud": tab.live?.said?.loud == true, "gone": tab.live?.said?.gone == true, "asleep": tab.asleep,
@@ -181,6 +183,7 @@ extension Bench {
         guard let routine = Routines.shared.running(session), routine.folder == true else {
             answer(["error": "this run keeps no folder: hand findings to suggest"]); return
         }
+        guard !LiveFolders.shared.hidesFromAI(folderOf: routine, in: browser) else { answer(["error": HiddenFromAI.spaceRefusal]); return }
         let raw = request["items"] as? [[String: Any]] ?? []
         var seen = Set<String>()
         let items = raw.prefix(Routines.folderMost + 10).compactMap { item -> LiveItem? in
@@ -196,7 +199,7 @@ extension Bench {
         }
         // Gone ones aren't counted against the folder's room.
         let kept = Array(items.filter { $0.said?.gone != true }.prefix(Routines.folderMost)) + items.filter { $0.said?.gone == true }
-        guard let diff = LiveFolders.shared.keep(routine, kept, in: browser) else {
+        guard let diff = LiveFolders.shared.keep(routine, kept, byRun: true, in: browser) else {
             answer(["error": "its folder couldn't be made in this window"]); return
         }
         Routines.shared.suggested(diff.add.count, by: session)
