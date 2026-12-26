@@ -229,7 +229,13 @@ final class NativeControl {
     /// What tabs.move takes: the tabs named, or every tab under the folder
     /// named when no tabs are.
     private func moving(_ arguments: [String: NativeValue], browser: Browser) throws -> [Tab] {
-        if arguments["tabs"] == nil, let id = string(arguments["folder"]) { return browser.tabs(in: try folder(id, browser: browser)) }
+        if arguments["tabs"] == nil, let id = string(arguments["folder"]) {
+            let inside = browser.tabs(in: try folder(id, browser: browser))
+            guard !inside.contains(where: { browser.whyHiddenFromAI($0)?.chosen == true }) else {
+                throw NativeFailure("hidden_from_ai", "This folder holds a page the person hides from AI, so an agent can't move it whole. Move its other tabs by their ids")
+            }
+            return inside
+        }
         return try strings(arguments["tabs"]).map { try tab($0, browser: browser) }
     }
 
@@ -237,6 +243,7 @@ final class NativeControl {
         guard let wanted = UUID(uuidString: id), let nest = browser.nests.first(where: { $0.id == wanted }) else {
             throw NativeFailure("not_found", "No such folder in the current space; folderId comes from native_context's tabs or folders")
         }
+        if browser.hidesFromAI(nest, space: browser.spaceID) { throw NativeFailure("hidden_from_ai", HiddenFromAI.siteRefusal) }
         return nest
     }
 
@@ -303,11 +310,6 @@ final class NativeControl {
 
     // MARK: - what is hidden from AI
 
-    /// A live folder of a site hidden from AI, or of a space that is.
-    private func hides(_ live: Live, space: UUID, browser: Browser) -> Bool {
-        browser.hidesFromAI(space: space) || HiddenSites.names(live.host) || AIUse.hidesSite(host: LiveSource.of(live.source)?.site)
-    }
-
     /// Nothing in a space hidden from AI: neither the space itself nor the
     /// row and folders of one on screen. Nor what Yab keeps for a site that
     /// is: its rule, its settings, its live folder.
@@ -320,8 +322,9 @@ final class NativeControl {
         default: break
         }
         if away, action.hasPrefix("live.") || arguments["folder"] != nil { throw NativeFailure("hidden_from_ai", HiddenFromAI.spaceRefusal) }
-        let live = kind == "liveFolder" ? LiveFolders.nests(in: browser).first { $0.id.uuidString == target }?.live : nil
-        if string(arguments["site"]).map(HiddenSites.names) == true || live.map({ hides($0, space: browser.spaceID, browser: browser) }) == true
+        let named = kind == "folder" || kind == "liveFolder" ? target : string(arguments["folder"])
+        let nest = named.flatMap(UUID.init(uuidString:)).flatMap { id in (browser.nests + LiveFolders.nests(in: browser)).first { $0.id == id } }
+        if string(arguments["site"]).map(HiddenSites.names) == true || nest.map({ browser.hidesFromAI($0, space: browser.spaceID) }) == true
             || AIUse.hidesSite(host: string(arguments["source"]).flatMap(LiveSource.of)?.site)
             || action == "live.follow_repo" && AIUse.hidesSite(host: "github.com") {
             throw NativeFailure("hidden_from_ai", HiddenFromAI.siteRefusal)
@@ -329,16 +332,18 @@ final class NativeControl {
     }
 
     /// A state as an agent hears it: the rows of its lists that are of a tab,
-    /// a site or a space hidden from AI left out. The change's own record
+    /// a site or a space hidden from AI left out, and the folder of a tab
+    /// that is in a hidden live one. The change's own record
     /// keeps them, to undo by.
     private func told(_ value: NativeValue, browser: Browser) -> Any {
         let tabs = Set((browser.tabs + browser.parkedTabs).filter(browser.hiddenFromAI).map(\.id.uuidString))
+        let folders = Set(browser.nests.filter { browser.hidesFromAI($0, space: browser.spaceID) }.map(\.id.uuidString))
         func hidden(_ row: NativeValue) -> Bool {
             switch row {
             case .string(let text): return tabs.contains(text) || HiddenSites.names(text)
             case .object(let row):
                 if let state = row["state"], hidden(state) { return true }
-                return string(row["id"]).map(tabs.contains) == true || string(row["site"]).map(HiddenSites.names) == true || string(row["host"]).map(HiddenSites.names) == true
+                return string(row["id"]).map { tabs.contains($0) || folders.contains($0) } == true || string(row["site"]).map(HiddenSites.names) == true || string(row["host"]).map(HiddenSites.names) == true
                     || AIUse.hidesSite(host: string(row["source"]).flatMap(LiveSource.of)?.site) || AIUse.hides(string(row["space"]))
             default: return false
             }
@@ -346,7 +351,10 @@ final class NativeControl {
         func rows(_ value: NativeValue) -> NativeValue {
             switch value {
             case .array(let list): return .array(list.filter { !hidden($0) }.map(rows))
-            case .object(let object): return .object(object.mapValues(rows))
+            case .object(let object):
+                var object = object
+                if case .object(let folder) = object["folder"], string(folder["id"]).map(folders.contains) == true { object["folder"] = .null }
+                return .object(object.mapValues(rows))
             default: return value
             }
         }
@@ -551,11 +559,12 @@ final class NativeControl {
         func metadata(_ tab: Tab) -> [String: Any] {
             var url = tab.address.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
             url?.query = nil; url?.fragment = nil; url?.user = nil; url?.password = nil; url?.path = ""
+            let nest = browser.nestForAI(tab)
             return ["id": tab.id.uuidString, "title": String(tab.label.prefix(160)), "url": url?.string ?? "", "active": browser.activeID == tab.id,
                     "pinned": tab.pin != nil, "inEverySpace": tab.everywhere != nil,
-                    "visible": browser.tabs.contains { $0 === tab }, "kept": tab.kept, "blank": tab.isBlank, "folderId": tab.nest?.id.uuidString ?? "", "folderName": tab.nest?.name ?? "",
+                    "visible": browser.tabs.contains { $0 === tab }, "kept": tab.kept, "blank": tab.isBlank, "folderId": nest?.id.uuidString ?? "", "folderName": nest?.name ?? "",
                     // The folders it is in from the top, a folder in a folder's included.
-                    "folderPath": tab.nest.map { $0.chain.map(\.name).joined(separator: " \u{203A} ") } ?? "",
+                    "folderPath": nest.map { $0.chain.map(\.name).joined(separator: " \u{203A} ") } ?? "",
                     "splitPartnerId": browser.partner(of: tab).flatMap { hidden($0) ? nil : $0.id.uuidString } ?? "",
                     "ownedByTask": tab.agent == session.id, "agentTab": tab.bench, "resourceVersion": changes.version("tab:" + tab.id.uuidString, tabState(tab)),
                     // When the user last looked at it: "close what I haven't used in a week".
@@ -607,9 +616,9 @@ final class NativeControl {
         }
         // Folders of the space on screen, a folder before the folders in it:
         // targets of tabs.move_to_folder and folder.ungroup.
-        out["folders"] = browser.hidesFromAI(space: browser.spaceID) ? [] : browser.nests.map { folderSummary($0, browser: browser) }
+        out["folders"] = browser.hidesFromAI(space: browser.spaceID) ? [] : browser.nests.filter { !browser.hidesFromAI($0, space: browser.spaceID) }.map { folderSummary($0, browser: browser) }
         out["liveFolders"] = ["enabled": browser.prefs.usesLiveFolders,
-                              "folders": LiveFolderSummary.all(in: browser).filter { !hides($0.live, space: $0.space, browser: browser) }.map { liveSummary($0, browser: browser) },
+                              "folders": LiveFolderSummary.all(in: browser).filter { !browser.hidesFromAI($0.live, space: $0.space) }.map { liveSummary($0, browser: browser) },
                               "sources": NativeActions.liveSources.compactMap(LiveSource.of).map {
                                   ["id": $0.id, "title": $0.title, "brings": LiveFoldersSettings.what($0.id), "lists": $0.lists.map { ["id": $0.id, "title": $0.title] }]
                               },
@@ -1367,26 +1376,37 @@ final class NativeControl {
         return result
     }
 
-    private func reorder(_ ids: [String], browser: Browser) throws {
-        let current = browser.tabs.filter { !$0.shy && !$0.bench }
+    /// The row in the order given. A tab hidden from AI is in no list an
+    /// agent has, so it isn't asked for and stays where it is, as a private
+    /// tab does. `whole`: an Undo, whose own record has every tab.
+    private func reorder(_ ids: [String], browser: Browser, whole: Bool = false) throws {
+        let row = browser.tabs.filter { !$0.shy && !$0.bench }
+        let held = whole ? [] : row.filter(browser.hiddenFromAI)
+        if let named = held.first(where: { ids.contains($0.id.uuidString) }) { _ = try tab(named.id.uuidString, browser: browser) }
+        let current = row.filter { tab in !held.contains { $0 === tab } }
         guard ids.count == current.count, Set(ids) == Set(current.map { $0.id.uuidString }) else { throw NativeFailure("invalid_arguments", "Give every user tab in this space exactly once, in the desired order") }
-        let order = try ids.map { try tab($0, browser: browser) }
+        let order = ids.compactMap { id in current.first { $0.id.uuidString == id } }
         let ranks = order.map { $0.pin != nil ? 0 : $0.kept ? 1 : 2 }
         guard ranks == ranks.sorted() else { throw NativeFailure("invalid_arguments", "Pins, kept tabs and ordinary tabs must stay in their separate blocks") }
-        for (index, tab) in order.enumerated() {
-            if let other = browser.partner(of: tab), let at = order.firstIndex(where: { $0 === other }), abs(index - at) != 1 {
-                throw NativeFailure("invalid_arguments", "Keep both sides of a split together")
+        // With those that stay put where they are: a folder or a split of
+        // one of them isn't parted from it either.
+        var given = order.makeIterator()
+        let laid = held.isEmpty ? order : row.map { tab in held.contains { $0 === tab } ? tab : given.next()! }
+        let stays = held.isEmpty ? "" : "; a tab the person hides from AI stays where it is in this row"
+        for (index, tab) in laid.enumerated() {
+            if let other = browser.partner(of: tab), let at = laid.firstIndex(where: { $0 === other }), abs(index - at) != 1 {
+                throw NativeFailure("invalid_arguments", "Keep both sides of a split together" + stays)
             }
             if let nest = tab.nest {
-                let indices = order.indices.filter { order[$0].nest === nest }
-                guard (indices.last! - indices.first! + 1) == indices.count else { throw NativeFailure("invalid_arguments", "Keep each folder's tabs together") }
+                let indices = laid.indices.filter { laid[$0].nest === nest }
+                guard (indices.last! - indices.first! + 1) == indices.count else { throw NativeFailure("invalid_arguments", "Keep each folder's tabs together" + stays) }
             }
         }
         guard ids != current.map({ $0.id.uuidString }) else { return }
-        var next = order.makeIterator()
+        var next = laid.makeIterator()
         browser.lay(browser.tabs.map { !$0.shy && !$0.bench ? next.next()! : $0 })
         browser.rememberSession()
-        guard browser.tabs.filter({ !$0.shy && !$0.bench }).map({ $0.id.uuidString }) == ids else { throw NativeFailure("verification_failed", "The tab order did not keep the requested order") }
+        guard browser.tabs.filter({ !$0.shy && !$0.bench }).map(\.id) == laid.map(\.id) else { throw NativeFailure("verification_failed", "The tab order did not keep the requested order") }
     }
 
     private func undo(_ id: String, session: String, browser: Browser) throws -> [String: Any] {
@@ -1493,7 +1513,7 @@ final class NativeControl {
                     Folders.shared.refresh()
                 }
                 let ids = objects(before["tabs"]).compactMap { row -> String? in if case .object(let state) = row["state"] { return string(state["id"]) }; return nil }
-                try reorder(ids, browser: browser)
+                try reorder(ids, browser: browser, whole: true)
                 if folders { browser.writeSession(now: true) }
             case "pages.set_fonts":
                 browser.prefs.pageFonts = try JSONDecoder().decode(PageFonts.self, from: JSONSerialization.data(withJSONObject: receipt.before.any))

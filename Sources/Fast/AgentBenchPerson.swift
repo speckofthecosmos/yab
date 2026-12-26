@@ -366,7 +366,7 @@ extension Bench {
             agents.touch(session, "autofill · \(site)")
             AgentFeed.shared.did(tab, .type)
             tab.walletLook()
-            tab.walletFill(address.filling, what: .address, origin: origin) { filled in
+            tab.walletFill(address.filling, what: .address, origin: origin, agent: true) { filled in
                 guard filled > 0 else {
                     answer(["error": "no address boxes here that Yab could fill: type it in, or call handoff"])
                     return
@@ -409,7 +409,7 @@ extension Bench {
         // Frames that drew their card's boxes after loading look now, while
         // the person confirms: no frame watches its page for them.
         tab.walletLook()
-        let also = tab.walletHosts(.card)
+        let also = tab.walletHosts(.card).filter { !AIUse.hidesSite(host: $0) }
         Wallet.prove("let an agent fill \(chosen.title) on \(site)" + (also.isEmpty ? "" : " (its form is \(also.joined(separator: ", ")))")) { proven in
             switch proven {
             case .yes: break
@@ -425,12 +425,14 @@ extension Bench {
                     AgentFeed.shared.did(tab, .type)
                     let data: [String: Any] = ["number": number, "name": chosen.name, "month": chosen.month, "year": chosen.year, "csc": code,
                                                "postal": home?.postal ?? "", "country": home?.country ?? ""]
-                    let passed = tab.walletPassed(.card)
+                    let passed = tab.walletPassed(.card, agent: true)
                     // Boxes left empty on purpose, said, or the agent reads them as a fill that broke.
-                    let empty = passed.isEmpty ? "" : " Card boxes in a frame of \(passed.joined(separator: ", ")), which is neither this shop nor a payment company, got nothing: call handoff so the person types them there."
-                    tab.walletFill(data, what: .card, origin: origin) { filled in
+                    let unseen = tab.wallet.hidden(for: .card)
+                    let empty = (passed.isEmpty ? "" : " Card boxes in a frame of \(passed.joined(separator: ", ")), which is neither this shop nor a payment company, got nothing: call handoff so the person types them there.")
+                        + (unseen ? " Card boxes in a frame of a site the person hides from AI got nothing: call handoff so the person types them there." : "")
+                    tab.walletFill(data, what: .card, origin: origin, agent: true) { filled in
                         guard filled > 0 else {
-                            answer(["error": passed.isEmpty ? "no card boxes here that Yab could fill: call handoff so the person pays" : "nothing filled." + empty])
+                            answer(["error": empty.isEmpty ? "no card boxes here that Yab could fill: call handoff so the person pays" : "nothing filled." + empty])
                             return
                         }
                         DispatchQueue.global(qos: .utility).async { Wallet.touch(card: chosen.id, on: site) }
@@ -997,10 +999,12 @@ extension Bench {
             return here
         }
         // Another site's frame: asked in each, the extensions' own left out.
+        // One of a site hidden from AI answers with no field (AgentPage.guarded).
         await withCheckedContinuation { done in AgentPage.discover(tab.page) { done.resume() } }
         let own = ManagerExtensions.shared.origins
         for frame in AgentPage.frames[ObjectIdentifier(tab.page)] ?? [] where !own.contains(where: frame.href.hasPrefix) {
-            guard let inner = try? await tab.page.call(fieldScript, arguments: [:], in: .named("yab-agent"), frame: frame.info) as? [String: Any],
+            let asked = AgentPage.guarded(fieldScript, frame: frame.info)
+            guard let inner = try? await tab.page.call(asked.body, arguments: asked.arguments, in: .named("yab-agent"), frame: frame.info) as? [String: Any],
                   inner["x"] != nil else { continue }
             let at = try? await tab.page.call(frameOffsetScript, arguments: ["href": inner["href"] as? String ?? frame.href,
                                                                                             "w": inner["w"] as? Double ?? frame.w, "h": inner["h"] as? Double ?? frame.h],

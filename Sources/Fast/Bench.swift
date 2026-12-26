@@ -620,20 +620,25 @@ final class Bench {
             // there to an agent; one in a space or on a site hidden from AI
             // is refused, and each of several when a call names them. An
             // agent's own tab that a link or a redirect took to such a site
-            // may still leave it or close.
+            // may still leave it or close; one signed in as a space hidden
+            // since it opened may only close.
             let leaving = subject?.bench == true && ["agent-go", "go", "close"].contains(verb)
             if let refusal = AssistantBoundary.targetRefusal(request, find: { find($0, in: browser) }, refusal: { tab in
                 switch browser.whyHiddenFromAI(tab) {
                 case .privateTab: return missing(["id": request["id"] ?? Bench.short(tab)])["error"] as? String
                 case .site where leaving: return nil
+                case .space where verb == "close" && tab.bench: return nil
                 case let why: return why?.told
                 }
             }) { answer(["error": refusal]); return }
             let plain = answer
             answer = { out in
                 // Where the call left the page counts too: a click, a script
-                // or a redirect may have ended on such a site since.
-                if verb != "close", browser.whyHiddenFromAI(subject) == .site || AIUse.hidesSite(of: (out["url"] as? String).flatMap(URL.init(string:))) {
+                // or a redirect may have ended on such a site since. So
+                // does its space, hidden while the call was under way.
+                let why = verb == "close" ? nil : browser.whyHiddenFromAI(subject)
+                if why == .space { plain(["error": HiddenFromAI.refusal]); return }
+                if verb != "close", why == .site || AIUse.hidesSite(of: (out["url"] as? String).flatMap(URL.init(string:))) {
                     plain(["error": HiddenFromAI.siteRefusal])
                     return
                 }
@@ -9896,6 +9901,7 @@ final class Bench {
     func describe(_ tab: Tab) -> [String: Any] {
         // The window the tab is in: a second window's tab in front is its own.
         let owner = BrowserWindows.shared.browsers.first { $0.tabs.contains { $0 === tab } } ?? browser
+        let nest = owner?.nestForAI(tab)
         return [
             "id": Bench.short(tab),
             "url": tab.address?.absoluteString ?? "",
@@ -9937,10 +9943,11 @@ final class Bench {
             // Where it was pinned or kept, and gone on from there.
             "home": tab.home?.absoluteString ?? "",
             "away": tab.awayFromHome,
-            "folder": tab.nest?.name ?? "",
+            // Not a live one hidden from AI.
+            "folder": nest?.name ?? "",
             // Its folder and the folders it is in, from the top down.
-            "folderPath": tab.nest?.chain.map(\.name) ?? [],
-            "folderToday": tab.nest?.today ?? false,
+            "folderPath": nest?.chain.map(\.name) ?? [],
+            "folderToday": nest?.today ?? false,
             "reader": tab.reader,
             "readable": tab.readable,
             "reading": (tab.reading * 100).rounded() / 100,

@@ -13,7 +13,8 @@ into Hidden from Personal. Then with localhost on Settings › AI's
 Hidden from AI: opening, fetching, a redirect and a link there, a watch
 and a download that end there, its frame in another site's page, leaving
 it, a link rule and a bookmark the person keeps, and the list after a
-relaunch.
+relaunch. And an agent's tabs opened in a space, Later, before it was
+hidden: one with its own sign-ins, one with the shared ones.
 
   agent_tabs.py APP_BINARY OUT_DIR   ("build/yab Dev.app/Contents/MacOS/yab")
 """
@@ -325,6 +326,38 @@ try:
     kept = ask("agent-bookmarks", session=session)
     ask("space", hideSite="localhost")
     check("and it is still there", "FRAMEWORDS" in json.dumps(kept), str(kept)[:300])
+
+    # 9. An agent's tab signed in as a space that is hidden only then.
+    def unseen(got):
+        return "hides that space from AI" in str(got.get("error", "")) or "hides this tab's space from AI" in str(got.get("error", ""))
+
+    ask("space", new="Later", own=True)
+    ask("space", to="Later")
+    time.sleep(.6)
+    own = ask("open", url=BASE + "/set?hidden", space="Later", session=session)
+    ask("wait", id=own["id"], seconds=10, session=session)
+    ask("agent-go", id=own["id"], url=BASE + "/inside", session=session)
+    ask("wait", id=own["id"], seconds=10, session=session)
+    text = ask("text", id=own["id"], session=session).get("text", "")
+    check("before, the agent reads its tab signed in as Later", "hidden=1" in text, dict(text=text[:120], error=own.get("error")))
+    ask("space", hidden=True)
+    for verb, more in (("text", {}), ("snapshot", {}), ("shot", {}), ("agent-go", dict(url=BASE + "/further")),
+                       ("agent-fetch", dict(url=BASE + "/echo")), ("agent-pdf", dict(format="txt"))):
+        got = ask(verb, id=own["id"], session=session, **more)
+        check(f"Later hidden, {verb} in that tab is refused", unseen(got) and "cookie=" not in json.dumps(got), {k: str(v)[:200] for k, v in got.items()})
+    got = ask("agent-read", url=BASE + "/echo", space="Later", session=session)
+    check("and a fetch with its sign-ins", unseen(got) and "cookie=" not in json.dumps(got), got)
+    check("it is on no list", own["id"] not in json.dumps(ask("agent-tabs", session=session)))
+    text = ask("text", id=two["id"], session=session)
+    check("a tab with the shared sign-ins goes on", "/two" in json.dumps(text), str(text)[:200])
+    ask("space", hidden=False)
+    text = ask("text", id=own["id"], session=session).get("text", "")
+    check("shown again, the tab is read again", "hidden=1" in text, text[:120])
+    ask("space", hidden=True)
+    closed = ask("close", id=own["id"], session=session)
+    check("hidden, it may be closed", "error" not in closed, closed)
+    ask("space", to="Personal")
+    time.sleep(.6)
 
     closed = ask("close", id=landed["id"], session=session)
     check("it may be closed", "error" not in closed, closed)

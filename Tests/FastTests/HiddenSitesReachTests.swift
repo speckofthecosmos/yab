@@ -340,6 +340,69 @@ struct HiddenSitesReachTests {
         }
     }
 
+    /// A tab on a page of another site showing the site's frame at `path`,
+    /// and that frame.
+    private func framed(_ server: Origin, _ path: String) async throws -> (tab: Fast.Tab, frame: PageFrame) {
+        let tab = Tab(bench: true)
+        tab.go(to: try #require(URL(string: server.url(path))))
+        for _ in 0..<200 {
+            try await Task.sleep(for: .milliseconds(50))
+            let frames = await withCheckedContinuation { done in tab.page.childFrames { done.resume(returning: $0) } }
+            guard let frame = frames.first(where: { $0.url?.host() == "localhost" }),
+                  let ready = try? await tab.page.call("return document.readyState === 'complete';", in: .agent, frame: frame) as? Bool, ready else { continue }
+            return (tab, frame)
+        }
+        tab.close()
+        throw URLError(.timedOut)
+    }
+
+    /// sign_in clicks the login field it finds, in another site's frame too.
+    @Test func aHiddenSitesFrameHasNoSignInField() async throws {
+        let server = try Origin(); defer { server.stop() }
+        let (tab, _) = try await framed(server, "/framedlogin"); defer { tab.close() }
+        await HiddenSitesTests.hiding(["localhost"]) {
+            let field = await Bench.signInField(in: tab)
+            #expect(field == nil, "\(String(describing: field))")
+        }
+        await HiddenSitesTests.hiding(["open-fixture.example"]) {
+            #expect(await Bench.signInField(in: tab)?.frame?.url?.host() == "localhost")
+        }
+        await HiddenSitesTests.hiding([]) { #expect(await Bench.signInField(in: tab)?.frame != nil) }
+    }
+
+    /// autofill puts the person's address or card into the frames that ask
+    /// for one: not this site's, for an agent. The person's own fill does.
+    @Test func anAgentsAutofillPutsNothingInItsFrame() async throws {
+        let server = try Origin(); defer { server.stop() }
+        let (tab, frame) = try await framed(server, "/framedlogin"); defer { tab.close() }
+        // A frame that said it has the boxes, as WalletRelay's script says it, and takes what it is given.
+        _ = try await tab.page.call("window.__yabWallet = { fill: (data) => { window.took = data.street; return 1; } }; return true;", in: .yab, frame: frame)
+        tab.wallet.remember(frame, as: "fixture", card: true, address: true)
+        tab.wallet.caretIn = "fixture"
+        let origin = Tab.originOf(tab.address)
+        func fill(_ street: String, agent: Bool) async -> Int {
+            await withCheckedContinuation { done in tab.walletFill(["street": street], what: .address, origin: origin, agent: agent) { done.resume(returning: $0) } }
+        }
+        func took() async -> String? { try? await tab.page.call("return window.took || null;", in: .yab, frame: frame) as? String }
+        await HiddenSitesTests.hiding(["localhost"]) {
+            #expect(await fill("1 Agent St", agent: true) == 0)
+            #expect(await took() == nil)
+            // Nor is the agent told which site's it is, only that it got nothing.
+            #expect(tab.wallet.hidden(for: .card) && tab.wallet.passed(for: .card, main: origin, agent: true).isEmpty)
+            #expect(await fill("2 Person St", agent: false) == 1)
+            #expect(await took() == "2 Person St")
+            tab.wallet.caretIn = ""
+            #expect(tab.wallet.passed(for: .card, main: origin, agent: true).isEmpty)
+            // The person is told.
+            #expect(!tab.wallet.passed(for: .card, main: origin).isEmpty)
+        }
+        await HiddenSitesTests.hiding(["open-fixture.example"]) {
+            #expect(!tab.wallet.hidden(for: .card) && !tab.wallet.passed(for: .card, main: origin, agent: true).isEmpty)
+            tab.wallet.caretIn = "fixture"
+            #expect(await fill("3 Agent St", agent: true) == 1)
+        }
+    }
+
     // MARK: - what Yab knows of the site
 
     /// Its folder isn't an agent's to delete with it inside, nor said why
@@ -519,11 +582,136 @@ struct HiddenSitesReachTests {
         await Self.hidingSpace(w.browser.spaceID) {
             let got = await w.ask(["do": "agent-native-context", "limit": 50])
             #expect(got["liveFolders"] != nil && !Self.text(got).contains(Self.secret), "\(got)")
+            let listed = await w.ask(["do": "agent-tabs"])
+            #expect(listed["tabs"] != nil && !Self.text(listed).contains(Self.secret), "\(listed)")
             for target in [["kind": "space", "id": w.browser.spaceID.uuidString], ["kind": "liveFolder", "id": live.id.uuidString],
                            ["kind": "folder", "id": live.id.uuidString]] {
                 let got = await w.ask(["do": "agent-native-context", "target": target])
                 #expect(Self.text(got).contains("hidden_from_ai"), "\(target): \(got)")
             }
+        }
+    }
+
+    /// A tab's row in agent-tabs: its folder's name, then its folders' from
+    /// the top.
+    static func folder(of tab: Fast.Tab, in rows: [[String: Any]]) -> [String]? {
+        rows.first { $0["id"] as? String == Bench.short(tab) }.map { [$0["folder"] as? String ?? ""] + ($0["folderPath"] as? [String] ?? []) }
+    }
+
+    /// A live folder is a folder too: its name and its path say the repository
+    /// it follows, and no more is an agent's to do with it by its id.
+    @Test func aLiveFolderOfTheSiteIsInNoFolderList() async {
+        let w = World(); defer { w.dispose() }
+        let live = Nest(name: Self.secret), plain = Nest(name: "Plain fixture")
+        live.live = Live(source: "github.pulls", host: "github.com")
+        let inner = Nest(name: "Inner fixture"); inner.parent = live
+        let there = Tab(), beside = Tab()
+        for (tab, nest) in [(there, live), (beside, plain)] {
+            tab.restore(url: Self.open, title: "In a folder"); tab.kept = true; tab.nest = nest
+        }
+        let away = UUID()
+        w.browser.spaces.append(Space(id: away, name: "Away", icon: "🏠", ownSignIns: false))
+        w.browser.lay([there, beside, w.user])
+        let wide = await w.ask(["do": "agent-native-context", "limit": 50])
+        #expect(Self.text(wide).contains(Self.secret))
+        let open = await w.ask(["do": "agent-tabs"])["tabs"] as? [[String: Any]] ?? []
+        #expect(Self.folder(of: there, in: open) == [Self.secret, Self.secret])
+        await HiddenSitesTests.hiding(["github.com"]) {
+            let got = await w.ask(["do": "agent-native-context", "limit": 50])
+            #expect((got["folders"] as? [[String: Any]])?.compactMap { $0["name"] as? String } == ["Plain fixture"], "\(got["folders"] ?? "")")
+            #expect(!Self.text(got).contains(Self.secret) && !Self.text(got).contains(live.id.uuidString), "\(got)")
+            // Its tab of another site is told of, without the folder it is in.
+            #expect(Self.text(got).contains(there.id.uuidString))
+            let row = await w.ask(["do": "agent-native-context", "target": ["kind": "folder", "id": plain.id.uuidString]])
+            #expect(row["error"] == nil && !Self.text(row).contains(Self.secret) && !Self.text(row).contains(live.id.uuidString), "\(row)")
+            let one = await w.ask(["do": "agent-native-context", "target": ["kind": "tab", "id": there.id.uuidString]])
+            #expect(one["error"] == nil && !Self.text(one).contains(Self.secret), "\(one)")
+            // Nor by the list of tabs, nor for one in a folder inside it.
+            for nest in [live, inner] {
+                there.nest = nest
+                let rows = await w.ask(["do": "agent-tabs"])["tabs"] as? [[String: Any]] ?? []
+                #expect(Self.folder(of: there, in: rows) == [""] && !Self.text(["rows": rows]).contains("Inner fixture"), "\(rows.map { $0["folderPath"] ?? "" })")
+                #expect(Self.folder(of: beside, in: rows) == ["Plain fixture", "Plain fixture"])
+            }
+            there.nest = live
+            let named = await w.ask(["do": "agent-native-context", "target": ["kind": "folder", "id": live.id.uuidString]])
+            #expect(named["code"] as? String == "hidden_from_ai", "\(named)")
+            let folder = ["kind": "folder", "id": live.id.uuidString]
+            for (action, target, arguments) in [("folder.ungroup", folder, [:]), ("tabs.move_to_folder", folder, ["tabs": [beside.id.uuidString]]),
+                                                ("tabs.move", ["kind": "space", "id": away.uuidString], ["folder": live.id.uuidString])] as [(String, [String: String], [String: Any])] {
+                let got = w.native(action, target: target, arguments)
+                #expect(got["code"] as? String == "hidden_from_ai", "\(action): \(got)")
+                let preview = await w.ask(["do": "agent-native-context", "action": action, "target": target, "arguments": arguments])
+                #expect(preview["code"] as? String == "hidden_from_ai", "\(action): \(preview)")
+            }
+            #expect(there.nest === live && beside.nest === plain)
+        }
+    }
+
+    // MARK: - every tab of a row
+
+    /// The site's tab is in no list an agent has, so it is asked of none: it
+    /// stays where it is, as a private tab does, and Undo puts back the rest.
+    @Test func theOtherTabsAreReorderedRoundTheSites() async throws {
+        let w = World(); defer { w.dispose() }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let control = NativeControl(file: folder.appendingPathComponent("operations.json"))
+        func call(_ verb: String, _ values: [String: Any]) -> [String: Any] {
+            var got: [String: Any] = [:]
+            control.handle("agent-native-" + verb, request: values.merging(["session": w.session.id, "requestId": UUID().uuidString]) { a, _ in a }, browser: w.browser) { got = $0 }
+            return got
+        }
+        let row = ["kind": "space", "id": w.browser.spaceID.uuidString]
+        func reorder(_ tabs: [Fast.Tab]) -> [String: Any] { call("apply", ["action": "tabs.reorder", "target": row, "arguments": ["tabs": tabs.map(\.id.uuidString)]]) }
+        let first = Tab(), second = Tab(), third = Tab()
+        for tab in [first, second, third] { tab.restore(url: Self.open, title: "Open") }
+        w.browser.lay([first, w.user, second, third])
+        await HiddenSitesTests.hiding {
+            let done = reorder([third, second, first])
+            #expect(done["status"] as? String == "verified", "\(done)")
+            #expect(!Self.text(done).contains(w.user.id.uuidString), "\(done)")
+            #expect(w.browser.tabs.map(\.id) == [third, w.user, second, first].map(\.id))
+            let undone = call("undo", ["changeId": done["operationId"] ?? ""])
+            #expect(undone["undone"] as? Bool == true, "\(undone)")
+            #expect(w.browser.tabs.map(\.id) == [first, w.user, second, third].map(\.id))
+            // Named, it is refused as it was; one of the others left out is still asked for.
+            #expect(reorder([w.user, third, second, first])["code"] as? String == "hidden_from_ai")
+            #expect(reorder([third, second])["code"] as? String == "invalid_arguments")
+            // A folder made and taken back leaves it where it stood.
+            let grouped = call("apply", ["action": "tabs.group", "target": row, "arguments": ["tabs": [first.id.uuidString, third.id.uuidString], "name": "Group"]])
+            #expect(grouped["status"] as? String == "verified", "\(grouped)")
+            let back = call("undo", ["changeId": grouped["operationId"] ?? ""])
+            #expect(back["undone"] as? Bool == true, "\(back)")
+            #expect(w.browser.tabs.map(\.id) == [first, w.user, second, third].map(\.id))
+            // A folder it is in isn't parted from it.
+            let nest = Nest(name: "Held")
+            for tab in [first, second, w.user] { tab.kept = true }
+            second.nest = nest; w.user.nest = nest
+            w.browser.lay([first, second, w.user, third])
+            #expect(reorder([second, first, third])["code"] as? String == "invalid_arguments")
+            #expect(w.browser.tabs.map(\.id) == [first, second, w.user, third].map(\.id))
+        }
+    }
+
+    /// Moved whole, a folder would take the site's tab with it.
+    @Test func aFolderHoldingItsTabIsNotMovedWhole() async {
+        let w = World(); defer { w.dispose() }
+        let nest = Nest(name: "Held"), beside = Tab(), away = UUID()
+        beside.restore(url: Self.open, title: "Open")
+        for tab in [w.user, beside] { tab.kept = true; tab.nest = nest }
+        w.browser.prefs.usesSpaces = true
+        w.browser.spaces.append(Space(id: away, name: "Away", icon: "🏠", ownSignIns: false))
+        Spaces.sharing.insert(away)
+        defer { Spaces.sharing.remove(away) }
+        w.browser.lay([w.user, beside])
+        let target = ["kind": "space", "id": away.uuidString]
+        await HiddenSitesTests.hiding {
+            let got = w.native("tabs.move", target: target, ["folder": nest.id.uuidString])
+            #expect(got["code"] as? String == "hidden_from_ai", "\(got)")
+            #expect(w.browser.tabs.map(\.id) == [w.user.id, beside.id])
+            #expect(w.native("tabs.move", target: target, ["tabs": [beside.id.uuidString]])["status"] as? String == "verified")
+            #expect(w.browser.tabs.map(\.id) == [w.user.id])
         }
     }
 
@@ -846,7 +1034,9 @@ struct HiddenSitesReachTests {
                     .trimmingCharacters(in: .whitespaces).split(separator: ":").first.map(String.init) ?? ""
                 lock.withLock { self.paths.append(host + path) }
                 let body = path == "/secret" ? "<title>\(HiddenSitesReachTests.secret)</title><p>\(HiddenSitesReachTests.secret) $41</p>" : path == "/framed"
-                    ? "<iframe src='\(hidden("/secret"))'></iframe><iframe src='\(url("/open"))'></iframe>" : "<p>open page</p>"
+                    ? "<iframe src='\(hidden("/secret"))'></iframe><iframe src='\(url("/open"))'></iframe>" : path == "/login"
+                    ? "<form><input type=email autocomplete=username><input type=password></form>" : path == "/framedlogin"
+                    ? "<p>open page</p><iframe src='\(hidden("/login"))' width=400 height=200></iframe>" : "<p>open page</p>"
                 let response = path == "/go"
                     ? "HTTP/1.1 302 Found\r\nLocation: \(hidden("/secret"))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     : "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n" + body

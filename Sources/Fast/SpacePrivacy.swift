@@ -58,8 +58,9 @@ enum HiddenFromAI {
     /// What an agent hears for a page on such a site, to open or to read.
     static let siteRefusal = "the person hides this site from AI in every space: an agent can't open, read or use its pages. A tab of yours that landed there can go to another site (navigate) or be closed. Don't look for another way in; say so in your answer."
 
-    /// What an agent hears for a tab in such a space.
-    static let refusal = "the person hides this tab's space from AI: an agent can't see or use its tabs. Ask them to move the page to another space."
+    /// What an agent hears for a tab in such a space, or a tab of its own
+    /// signed in as one.
+    static let refusal = "the person hides this tab's space from AI: an agent can't see or use its tabs. Ask them to move the page to another space. A tab of yours with that space's sign-ins can only be closed."
 
     /// What an agent hears for opening or reading in one.
     static let spaceRefusal = "the person hides that space from AI: an agent can't open pages or use its sign-ins there. Use another space."
@@ -67,16 +68,17 @@ enum HiddenFromAI {
 
 extension Browser {
     /// Why no agent or model is given this tab, or nil when it may be. A
-    /// page on a site hidden from AI, whoever's the tab. For its space,
-    /// never an agent's own tab, which is no space's row and works on in
-    /// whichever space is on screen (never one hidden from AI: agentHome),
-    /// nor a pin every space shares. A
+    /// page on a site hidden from AI, whoever's the tab. For its space, not
+    /// a pin every space shares, nor an agent's own tab, which is no space's
+    /// row and works on in whichever space is on screen (never one hidden
+    /// from AI: agentHome), unless it is signed in as a hidden one. A
     /// person's tab an agent took along counts by the space it came from.
     func whyHiddenFromAI(_ tab: Tab?) -> HiddenFromAI? {
         guard let tab else { return nil }
         if tab.shy { return .privateTab }
         if tab.onHiddenSite { return .site }
-        guard !tab.bench, tab.everywhere == nil, let id = tab.homeSpace ?? spaceHolding(tab) else { return nil }
+        if tab.bench { return hidesSignIns(of: tab) ? .space : nil }
+        guard tab.everywhere == nil, let id = tab.homeSpace ?? spaceHolding(tab) else { return nil }
         return hidesFromAI(space: id) ? .space : nil
     }
 
@@ -86,6 +88,33 @@ extension Browser {
     /// This window's list says so, or the one last written by any window.
     func hidesFromAI(space id: UUID) -> Bool {
         spaces.contains { $0.id == id && $0.has(.hiddenFromAI) } || AIUse.hides(id.uuidString)
+    }
+
+    /// A live folder of a site hidden from AI, or of a space that is.
+    func hidesFromAI(_ live: Live, space: UUID?) -> Bool {
+        space.map { hidesFromAI(space: $0) } == true || HiddenSites.names(live.host) || AIUse.hidesSite(host: LiveSource.of(live.source)?.site)
+    }
+
+    /// The same for a folder as an ordinary one: a live folder is among
+    /// those too, and one in it goes with it.
+    func hidesFromAI(_ nest: Nest, space: UUID?) -> Bool {
+        nest.chain.contains { $0.live.map { hidesFromAI($0, space: space) } == true }
+    }
+
+    /// The folder an agent is told a tab is in: a tab of another site in a
+    /// hidden live folder is told of, without it.
+    func nestForAI(_ tab: Tab) -> Nest? {
+        tab.nest.flatMap { hidesFromAI($0, space: tab.homeSpace ?? spaceHolding(tab)) ? nil : $0 }
+    }
+
+    /// An agent's tab opened with a space's own sign-ins before that space
+    /// was hidden keeps them for as long as it is open. Not the shared
+    /// sign-ins, nor those another space, not hidden, signs in with too.
+    private func hidesSignIns(of tab: Tab) -> Bool {
+        guard !AIUse.hiddenSpaces.isEmpty || spaces.contains(where: { $0.has(.hiddenFromAI) }),
+              let own = Spaces.ownSpace(of: tab.store) else { return false }
+        let signedIn = spaces.filter { $0.ownSignIns && Spaces.signIn(of: $0.id) == own }
+        return signedIn.isEmpty ? hidesFromAI(space: own) : signedIn.allSatisfy { hidesFromAI(space: $0.id) }
     }
 
     /// Where an agent's page goes when it names no space: the one on

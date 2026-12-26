@@ -32,11 +32,7 @@ enum AgentPage {
     /// what it returns: in the page, or in one of its frames.
     static func run(_ tab: Tab, _ body: String, _ arguments: [String: Any] = [:], frame: PageFrame? = nil, _ done: @escaping @MainActor (Result<Any?, Error>) -> Void) {
         let page = tab.page
-        var body = body, arguments = arguments
-        if frame != nil, !AIUse.hiddenSites.isEmpty {
-            body = frameGuard + body
-            arguments["yabHidden"] = ["sites": AIUse.hiddenSites, "refusal": HiddenFromAI.siteRefusal] as [String: Any]
-        }
+        let (body, arguments) = guarded(body, arguments, frame: frame)
         let execute = {
             page.call(AgentSecrets.guardBody + body, arguments: arguments, in: .agent, frame: frame) { result in
                 MainActor.assumeIsolated {
@@ -57,6 +53,14 @@ enum AgentPage {
             guard await AgentSecrets.check(page) else { done(.failure(AgentSecrets.Refused(page))); return }
             execute()
         }
+    }
+
+    /// A function body as an agent may run it in a frame, with its arguments:
+    /// behind `frameGuard`, or as it is in the page and where no site is hidden.
+    static func guarded(_ body: String, _ arguments: [String: Any] = [:], frame: PageFrame?) -> (body: String, arguments: [String: Any]) {
+        guard frame != nil, !AIUse.hiddenSites.isEmpty else { return (body, arguments) }
+        let hidden: [String: Any] = ["sites": AIUse.hiddenSites, "refusal": HiddenFromAI.siteRefusal]
+        return (frameGuard + body, arguments.merging(["yabHidden": hidden]) { _, new in new })
     }
 
     /// In a frame, before anything asked of it: one that holds a site hidden

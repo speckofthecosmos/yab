@@ -172,13 +172,21 @@ final class WalletWatch {
 
     /// The sites whose frames said they hold those boxes but are none of
     /// the above, "localhost:8752": left empty, and said so, since boxes
-    /// left empty with nothing said read as a fill that broke.
-    func passed(for group: WalletField.Group, main: String) -> [String] {
-        let hosts = known.filter { holds($0, group) && !trusted($0, main: main) }.map { entry in
+    /// left empty with nothing said read as a fill that broke. For an
+    /// `agent`, without a site hidden from AI (`hidden`).
+    func passed(for group: WalletField.Group, main: String, agent: Bool = false) -> [String] {
+        let hosts = known.filter { holds($0, group) && !trusted($0, main: main) && !(agent && AIUse.hidesSite(host: $0.frame.origin.host)) }.map { entry in
             let o = entry.frame.origin
             return o.port == 0 ? o.host.lowercased() : "\(o.host.lowercased()):\(o.port)"
         }
         return Array(Set(hosts.filter { !$0.isEmpty })).sorted()
+    }
+
+    /// Whether a frame of a site hidden from AI said it holds those boxes:
+    /// an agent's fill leaves them empty (Tab.walletFill), and says so
+    /// without saying which site.
+    func hidden(for group: WalletField.Group) -> Bool {
+        known.contains { holds($0, group) && AIUse.hidesSite(host: $0.frame.origin.host) }
     }
 
     private func holds(_ entry: (name: String, frame: PageFrame, card: Bool, address: Bool), _ group: WalletField.Group) -> Bool {
@@ -547,8 +555,9 @@ extension Tab {
 
     /// Puts a card or an address into the page: the top page and every
     /// frame that said it holds a card's boxes. Only into the page it was
-    /// picked for. `done` hears how many boxes took something.
-    func walletFill(_ data: [String: Any], what: WalletField.Group, origin: String, done: @escaping (Int) -> Void) {
+    /// picked for. `done` hears how many boxes took something. `agent`: asked
+    /// for by one, so nothing goes into a frame of a site hidden from AI.
+    func walletFill(_ data: [String: Any], what: WalletField.Group, origin: String, agent: Bool = false, done: @escaping (Int) -> Void) {
         guard !gone, !asleep, let web = builtPage, Tab.originOf(address) == origin else { return done(0) }
         let frames: [PageFrame?] = [nil] + wallet.frames(for: what, main: origin).map { Optional($0) }
         // What went into a page, so no agent reads it back (Wallet.hide).
@@ -564,9 +573,12 @@ extension Tab {
         // A page's own menus are opened and picked one by one, so a while.
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { tell() }
         for frame in frames {
+            let fill = "return window.__yabWallet ? window.__yabWallet.fill(data, what) : 0"
+            let given: [String: Any] = ["data": data, "what": what.rawValue]
+            let (body, arguments) = agent ? AgentPage.guarded(fill, given, frame: frame) : (fill, given)
             web.call(
-                "return window.__yabWallet ? window.__yabWallet.fill(data, what) : 0",
-                arguments: ["data": data, "what": what.rawValue],
+                body,
+                arguments: arguments,
                 in: .yab, frame: frame
             ) { result in
                 MainActor.assumeIsolated {
@@ -579,8 +591,8 @@ extension Tab {
     }
 
     /// The sites whose frames hold such boxes and get nothing (WalletWatch.passed).
-    func walletPassed(_ group: WalletField.Group) -> [String] {
-        wallet.passed(for: group, main: Tab.originOf(address))
+    func walletPassed(_ group: WalletField.Group, agent: Bool = false) -> [String] {
+        wallet.passed(for: group, main: Tab.originOf(address), agent: agent)
     }
 
     /// The sites besides this page's own whose frames a card would go

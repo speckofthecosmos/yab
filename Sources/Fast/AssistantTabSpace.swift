@@ -29,7 +29,8 @@ extension Browser {
     /// only there, never in a space signed in as someone else (feedback
     /// #448). One with the shared sign-ins still follows you, but never
     /// into a space hidden from AI: opened while one is on screen, it is
-    /// kept in the space it was opened for (SpacePrivacy).
+    /// kept in the space it was opened for (SpacePrivacy). Of several
+    /// signed in as one, the first that isn't hidden.
     func placeAssistantTab(_ tab: Tab) {
         guard tab.bench else { return }
         let home: Space?
@@ -43,7 +44,8 @@ extension Browser {
                 home = spaces.first(where: { $0.id == grant.space }) ?? spaces.first
             }
         } else if tab.agent != nil, tab.agent != Agents.script {
-            home = Spaces.ownSpace(of: tab.store).flatMap { id in spaces.first { Spaces.signIn(of: $0.id) == id && $0.ownSignIns } }
+            let signedIn = Spaces.ownSpace(of: tab.store).map { id in spaces.filter { Spaces.signIn(of: $0.id) == id && $0.ownSignIns } } ?? []
+            home = signedIn.first { !hidesFromAI(space: $0.id) } ?? signedIn.first
                 ?? (hidesFromAI(space: spaceID) ? agentHome(for: tab) : nil)
         } else {
             home = nil

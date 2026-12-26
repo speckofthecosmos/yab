@@ -151,6 +151,28 @@ struct SpaceHiddenFromAIAgentTests {
             }
         }
 
+        /// Another space, with sign-ins of its own or `owner`'s.
+        func add(_ name: String, with owner: UUID? = nil) -> UUID {
+            var space = Space(id: UUID(), name: name, icon: "🔒", ownSignIns: true)
+            space.signInWith = owner
+            if let owner { Spaces.joining(space.id, with: owner) }
+            browser.spaces.append(space)
+            return space.id
+        }
+
+        func hide(_ id: UUID, _ on: Bool) {
+            guard let at = browser.spaces.firstIndex(where: { $0.id == id }) else { return }
+            browser.spaces[at].privacy = on ? .hiddenFromAI : nil
+        }
+
+        /// Opened as Bench's open opens it, without its network.
+        func agentTab(in space: UUID) -> Tab {
+            let tab = browser.benchOpen(URL(string: "about:blank")!, space: space)
+            tab.restore(url: url, title: "Agent fixture page")
+            tab.agent = session.id
+            return tab
+        }
+
         func dispose() {
             bench.stop()
             Store.settings.set(previousBench, forKey: "bench")
@@ -209,5 +231,63 @@ struct SpaceHiddenFromAIAgentTests {
                        browser: w.browser) { got = $0 }
         #expect("\(got)".contains("hidden_from_ai"), "\(got)")
         #expect(w.browser.tabs.contains { $0 === w.user })
+    }
+
+    // MARK: - an agent's tab with a space's own sign-ins
+
+    /// Opened while the space was an agent's to use: hidden since, the tab
+    /// is still signed in as it, so no agent is given it but to close it.
+    @Test func anAgentsTabSignedInAsASpaceHiddenSinceIsRefused() async {
+        let w = World(hidden: false); defer { w.dispose() }
+        let away = w.add("Away"); defer { Spaces.erase(away) }
+        let theirs = w.agentTab(in: away), shared = w.agentTab(in: w.browser.spaceID)
+        #expect(theirs.store === Spaces.store(for: away) && shared.store === Store.websites)
+        let before = await w.ask(["do": "agent-tabs"])
+        #expect("\(before)".contains(Bench.short(theirs)) && "\(before)".contains(Bench.short(shared)), "\(before)")
+        w.hide(away, true)
+        #expect(w.browser.whyHiddenFromAI(theirs) == .space)
+        for verb in ["text", "snapshot", "shot", "act", "press", "agent-eval", "agent-fetch", "agent-go", "agent-show", "settle", "handoff"] {
+            let got = await w.ask(["do": verb, "id": Bench.short(theirs), "js": "1", "ref": "e1", "action": "click", "keys": "Enter", "url": w.url.absoluteString])
+            #expect(got["error"] as? String == HiddenFromAI.refusal, "\(verb): \(got)")
+        }
+        let read = await w.ask(["do": "agent-read", "url": w.url.absoluteString, "space": "Away"])
+        #expect(read["error"] as? String == HiddenFromAI.spaceRefusal, "\(read)")
+        let after = await w.ask(["do": "agent-tabs"])
+        #expect(!"\(after)".contains(Bench.short(theirs)), "\(after)")
+        // One with the shared sign-ins works on as it did.
+        #expect("\(after)".contains(Bench.short(shared)), "\(after)")
+        #expect(w.browser.whyHiddenFromAI(shared) == nil)
+        w.hide(away, false)
+        #expect(w.browser.whyHiddenFromAI(theirs) == nil)
+        w.hide(away, true)
+        let closed = await w.ask(["do": "close", "id": Bench.short(theirs)])
+        #expect(closed["closed"] as? Int == 1, "\(closed)")
+        #expect(!w.browser.everyTab.contains { $0 === theirs })
+    }
+
+    /// Hidden while a call was under way: its answer isn't given either.
+    @Test func anAnswerThatComesAfterTheSpaceWasHiddenIsNotGiven() async throws {
+        let w = World(hidden: false); defer { w.dispose() }
+        let away = w.add("Away"); defer { Spaces.erase(away) }
+        let theirs = w.agentTab(in: away)
+        async let waited = w.ask(["do": "wait", "id": Bench.short(theirs), "text": "never there", "seconds": 1.5])
+        try await Task.sleep(for: .milliseconds(500))
+        w.hide(away, true)
+        let got = await waited
+        #expect(got["error"] as? String == HiddenFromAI.refusal, "\(got)")
+    }
+
+    /// Two spaces signed in as one: the sign-ins are still the other's while
+    /// it isn't hidden, and the tab is kept in its row.
+    @Test func signInsSharedWithASpaceThatIsNotHiddenAreStillAnAgents() {
+        let w = World(hidden: false); defer { w.dispose() }
+        let away = w.add("Away"), beside = w.add("Beside", with: away); defer { Spaces.erase(away) }
+        w.hide(away, true)
+        let tab = w.agentTab(in: beside)
+        #expect(tab.store === Spaces.store(for: away))
+        #expect(w.browser.whyHiddenFromAI(tab) == nil)
+        #expect(w.browser.spaceHolding(tab.id) == beside)
+        w.hide(beside, true)
+        #expect(w.browser.whyHiddenFromAI(tab) == .space)
     }
 }
